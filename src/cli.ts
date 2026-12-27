@@ -1,4 +1,3 @@
-#!/usr/bin/env bun
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,9 +8,9 @@ import {
 import { toPlist } from "./plist.ts";
 import { summarise } from "./report.ts";
 
-const HELP = `santa-rules: block writes outside the folders in allow.conf, using Santa.
+const HELP = `fsguard: block writes outside the folders in allow.conf, using Santa.
 
-usage: santa-rules <command>
+usage: vpx _fsguard <command>
   check PATH...    say whether programs may write to PATH
   build            write santa-rules.plist and santa.mobileconfig for review
   apply audit      install the rules; only log what would be blocked
@@ -67,7 +66,7 @@ function showChanges(policy: Policy) {
 function apply(mode: Mode) {
   const policy = loadRules().policy(mode);
   showChanges(policy);
-  const temp = mkdtempSync(join(tmpdir(), "santa-rules-"));
+  const temp = mkdtempSync(join(tmpdir(), "fsguard-"));
   process.on("exit", () => rmSync(temp, { recursive: true, force: true }));
   const file = join(temp, "santa-rules.plist");
   writeFileSync(file, toPlist(policy));
@@ -88,7 +87,7 @@ function report() {
   }
 }
 
-function main([command = "help", ...args]: string[]) {
+function dispatch([command = "help", ...args]: string[]) {
   const [mode] = args;
   if (command === "check" && args.length > 0) check(args);
   else if (command === "build" && args.length === 0) build();
@@ -100,11 +99,13 @@ function main([command = "help", ...args]: string[]) {
   }
 }
 
-try {
-  main(process.argv.slice(2));
-} catch (error) {
-  const known = error instanceof UserError || (error instanceof Error && "code" in error);
-  if (!known) throw error;
-  console.error(`santa-rules: ${error.message}`);
-  process.exit(1);
+export function main(args: string[]) {
+  try {
+    dispatch(args);
+  } catch (error) {
+    const known = error instanceof UserError || (error instanceof Error && "code" in error);
+    if (!known) throw error;
+    console.error(`fsguard: ${error.message}`);
+    process.exit(1);
+  }
 }

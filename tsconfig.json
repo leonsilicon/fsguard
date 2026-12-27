@@ -18,5 +18,5 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true
   },
-  "include": ["src", "tests"]
+  "include": ["_fsguard.ts", "src", "tests"]
 }

@@ -18,7 +18,7 @@ const LIST = "# comment\n\n~/Developer\n~/we ird(1)\n~/single.txt\n~/.hist*\n~/L
 for (const dir of ["Developer", "we ird(1)", "tools", "other", "a&b"]) mkdirSync(join(home, dir), { recursive: true });
 writeFileSync(join(home, "single.txt"), "");
 cpSync(join(dirname(import.meta.dir), "src"), join(tools, "src"), { recursive: true });
-symlinkSync("src/cli.ts", join(tools, "santa-rules"));
+cpSync(join(dirname(import.meta.dir), "_fsguard.ts"), join(tools, "_fsguard.ts"));
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
 function load(text = LIST) {
@@ -26,7 +26,7 @@ function load(text = LIST) {
   return new Rules(home, readAllowlist(conf, home));
 }
 function cli(...args: string[]) {
-  const result = Bun.spawnSync([process.execPath, join(tools, "santa-rules"), ...args], {
+  const result = Bun.spawnSync([process.execPath, join(tools, "_fsguard.ts"), ...args], {
     env: { HOME: home }, stdout: "pipe", stderr: "pipe",
   });
   return { code: result.exitCode, out: result.stdout.toString() + result.stderr.toString() };
