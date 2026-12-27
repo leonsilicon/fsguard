@@ -10,33 +10,33 @@ This is a guard rail against stray writes, not protection from malware. See [Lim
 
 ## Set up
 
-You need [Homebrew](https://brew.sh) and [Bun](https://bun.sh) 1.4.5 or newer. There are no runtime dependencies.
-
-The commands below use `vpx` from [Vite+](https://viteplus.dev), run inside this folder. Without it, replace `vpx _fsguard` with `bun _fsguard.ts`.
-
 ```sh
+curl -fsSL https://vite.plus | bash     # skip if you have Vite+; then open a new terminal
 git clone https://github.com/leonsilicon/fsguard
 cd fsguard
-bun install
-cp allow.example.conf allow.conf      # then edit it
-vpx _fsguard build                    # writes the files to review
-vpx _fsguard apply audit              # installs the rules, log-only
-open santa.mobileconfig               # then approve it in System Settings
-brew install --cask santa
+vp i
+vpx _fsguard
 ```
 
-Then turn Santa on in both places in System Settings:
+That's all you need to install: [Vite+](https://viteplus.dev) provides Bun, and fsguard downloads Santa, checking its checksum and signature first.
 
-- General > Login Items & Extensions > Endpoint Security Extensions
-- Privacy & Security > Full Disk Access
+`vpx _fsguard` goes through each step, opens the right System Settings page, and waits for you to approve:
 
-`santactl status` should show `Rule Count: 3` under Watch Items. The profile runs Santa in Monitor mode, so it won't stop programs from launching.
+1. Your Mac password, to install the rules and Santa
+2. The "fsguard: Santa settings" profile
+3. Santa under **Endpoint Security Extensions**
+4. Santa under **Full Disk Access**
 
-**Stay in audit mode for a few days.** Run `vpx _fsguard report` to see what would have been blocked, and allow what's legitimate. Then start blocking:
+You can stop at any point and run it again to carry on. It never switches blocking on or off.
+
+**It starts by only logging.** Use your Mac normally for a few days, then see what would have been blocked, and allow what's legitimate. Then start blocking:
 
 ```sh
-vpx _fsguard apply enforce           # `apply audit` goes back to log-only
+vpx _fsguard report
+vpx _fsguard apply enforce            # `apply audit` goes back to log-only
 ```
+
+Santa runs in Monitor mode, so it won't stop programs from launching. Run `vpx _fsguard` from inside this folder.
 
 ## The allowlist
 
@@ -45,10 +45,11 @@ vpx _fsguard apply enforce           # `apply audit` goes back to log-only
 ~/.claude.json*      anything starting with this, for files with .lock or .tmp siblings
 ```
 
-Run `apply` again after changing it. Santa uses its own copy, owned by root, and `apply` shows what changed before asking for your password. Entries that would allow your whole home folder or all of `/Library` are refused.
+Setup creates `allow.conf` from `allow.example.conf`. Run `apply` again after changing it. Santa uses its own copy, owned by root, and `apply` shows what changed before asking for your password. Entries that would allow your whole home folder or all of `/Library` are refused.
 
 | Command | |
 |---|---|
+| `vpx _fsguard` | Set everything up, or carry on where it stopped |
 | `vpx _fsguard check PATH` | Say whether programs may write there |
 | `vpx _fsguard build` | Write the rules and profile here for review |
 | `vpx _fsguard apply audit` | Install the rules, log-only |
@@ -75,15 +76,16 @@ Run `apply` again after changing it. Santa uses its own copy, owned by root, and
 ## Uninstall
 
 ```sh
-brew uninstall --cask santa
+curl -fsSL https://raw.githubusercontent.com/northpolesec/santa/2026.11/Conf/uninstall.sh | sudo bash
 sudo rm -r "/Library/Application Support/fsguard"
 ```
 
-Then remove the "fsguard: Santa settings" profile in System Settings.
+The first line is Santa's own uninstaller. If you installed Santa with Homebrew, use `brew uninstall --cask santa` instead. Then remove the "fsguard: Santa settings" profile in System Settings.
 
 ## Tests
 
 ```sh
+vp i
 bun test
 bun run typecheck
 ```

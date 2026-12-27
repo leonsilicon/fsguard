@@ -10,6 +10,7 @@
   "os": [
     "darwin"
   ],
+  "packageManager": "bun@1.5.0",
   "engines": {
     "bun": ">=1.4.5"
   },
