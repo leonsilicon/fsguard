@@ -1,0 +1,217 @@
+#!/usr/bin/python3 -I
+"""santa-rules: enforce the fsguard allowlist system-wide using Santa.
+
+usage: santa-rules <command>
+  check PATH...    say what a non-Apple app may do at PATH
+  build            write santa-rules.plist and santa.mobileconfig for review
+  apply audit      install the rules; only log what would be blocked
+  apply enforce    install the rules; really block
+  report           summarise what was (or would have been) blocked
+
+`apply` and `report` ask for your password. Apple's own programs are exempt,
+because macOS can't run without that; fsguard covers them in terminals.
+"""
+import collections, os, plistlib, re, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.realpath(os.path.expanduser("~"))
+ROOT_DIR = "/Library/Application Support/fsguard"
+RULES = ROOT_DIR + "/santa-rules.plist"
+LOG = "/var/db/santa/santa.log"
+
+# Folders where writes are blocked unless something more specific allows them.
+# Santa applies the longest matching path. Temp folders, /Applications and
+# /private/var aren't listed: apps or macOS itself write there all the time.
+BLOCKED = [HOME, "/Users/Shared", "/Library", "/private/etc", "/usr/local", "/opt",
+           HERE, ROOT_DIR]
+
+
+def die(msg):
+    sys.exit(f"santa-rules: {msg}")
+
+
+def read_conf(name):
+    """Return (path, is_prefix_pattern) pairs from an allowlist file."""
+    out = []
+    if not os.path.exists(os.path.join(HERE, name)):
+        example = name.replace(".conf", ".example.conf")
+        die(f"no {name} in {HERE} (start with: cp {example} {name})")
+    with open(os.path.join(HERE, name)) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            path = HOME + line[1:] if line == "~" or line.startswith("~/") else line
+            pattern = path.endswith("*")
+            path = path[:-1] if pattern else path
+            if not path.startswith("/") or (pattern and path.endswith("/")):
+                die(f"{name}:{n}: bad entry: {line}")
+            if re.search(r"[*?\[\]\\]", path):
+                die(f"{name}:{n}: Santa would treat this as a wildcard: {line}")
+            if pattern:
+                path = os.path.join(os.path.realpath(os.path.dirname(path)),
+                                    os.path.basename(path))
+            else:
+                path = os.path.realpath(path)
+            # Never allow a whole blocked folder, or anything containing one.
+            hit = [b for b in (HOME, "/Library", "/Users/Shared", "/private/etc", "/opt")
+                   if (b + "/").startswith(path if pattern else path.rstrip("/") + "/")]
+            if hit:
+                die(f"{name}:{n}: too broad: {line}")
+            out.append((path, pattern))
+    return out
+
+
+def rule_paths():
+    """Return {(path, is_prefix): 'blocked' | 'allowed'}."""
+    # Santa matches prefixes as plain text, so folders need a trailing slash or
+    # ~/Developer would also match ~/Developer-other.
+    rules = {(b + "/", True): "blocked" for b in BLOCKED}
+    for path, pattern in read_conf("allow.conf") + read_conf("santa-allow.conf"):
+        if not any(path.startswith(b + "/") for b in BLOCKED):
+            continue  # nothing blocks it, so it needs no exception
+        if pattern:
+            keys = [(path, True)]
+        elif os.path.isfile(path):
+            keys = [(path, False)]
+        else:
+            keys = [(path + "/", True)]
+            if not os.path.exists(path):
+                keys.append((path, False))  # let it be created
+        for key in keys:
+            rules.setdefault(key, "allowed")
+    return rules
+
+
+def lookup(path, rules):
+    """Same choice Santa makes: longest prefix, or an exact literal."""
+    best = max((k for k in rules if (path.startswith(k[0]) if k[1] else path == k[0])),
+               key=lambda k: len(k[0]), default=None)
+    return rules[best] if best else "not covered"
+
+
+def policy(mode):
+    rules = rule_paths()
+
+    def paths(kind):
+        return [{"Path": p, "IsPrefix": pre}
+                for (p, pre), k in sorted(rules.items()) if k == kind]
+
+    options = {"AllowReadAccess": True, "AuditOnly": mode != "enforce"}
+    return {
+        "Version": f"fsguard-{mode}",
+        "WatchItems": {
+            "fsguard-blocked": {
+                "Paths": paths("blocked"),
+                "Options": {**options, "RuleType": "PathsWithAllowedProcesses",
+                            "BlockMessage": "This folder isn't on your fsguard allowlist."},
+                "Processes": [{"PlatformBinary": True},
+                              {"TeamID": "ZMCG7MLDV9"}],  # Santa itself
+            },
+            # "Deny these processes" with no processes listed: everyone may write.
+            "fsguard-allowed": {
+                "Paths": paths("allowed"),
+                "Options": {**options, "RuleType": "PathsWithDeniedProcesses"},
+                "Processes": [],
+            },
+        },
+    }
+
+
+def profile():
+    return {
+        "PayloadContent": [{
+            "PayloadType": "com.northpolesec.santa",
+            "PayloadIdentifier": "local.fsguard.santa.settings",
+            "PayloadUUID": "6B0C3C1E-6E0B-4B43-9C55-0D9F5B1C7A21",
+            "PayloadVersion": 1,
+            "PayloadDisplayName": "Santa settings",
+            "ClientMode": 1,  # Monitor: Santa never stops programs from running
+            "FileAccessPolicyPlist": RULES,
+            "FileAccessPolicyUpdateIntervalSec": 60,
+            "EventLogType": "file",
+            "Telemetry": ["FileAccess"],  # don't log every program launch
+        }],
+        "PayloadType": "Configuration",
+        "PayloadIdentifier": "local.fsguard.santa",
+        "PayloadUUID": "D2A7F0B4-3A56-4C0C-8E0E-5F6C2E8B9D13",
+        "PayloadVersion": 1,
+        "PayloadScope": "System",
+        "PayloadRemovalDisallowed": False,
+        "PayloadDisplayName": "fsguard: Santa settings",
+        "PayloadDescription": "Points Santa at the fsguard file access rules.",
+    }
+
+
+def build():
+    for name, data in (("santa-rules.plist", policy("audit")),
+                       ("santa.mobileconfig", profile())):
+        with open(os.path.join(HERE, name), "wb") as f:
+            plistlib.dump(data, f)
+        print("wrote", os.path.join(HERE, name))
+
+
+def apply(mode):
+    if mode not in ("audit", "enforce"):
+        die("usage: santa-rules apply audit|enforce")
+    if os.environ.get("FSGUARD_ACTIVE"):
+        die("run this from an unguarded terminal; sudo is blocked in guarded ones")
+    data = plistlib.dumps(policy(mode))
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(data)
+        f.flush()
+        # Root owns the live copy, so apps can't quietly change their own rules.
+        subprocess.run(["/usr/bin/sudo", "/bin/sh", "-c",
+                        '/bin/mkdir -p "$1" && /usr/bin/install -o root -g wheel -m 644 "$2" "$3"',
+                        "sh", ROOT_DIR, f.name, RULES], check=True)
+    print(f"Installed in {mode} mode. Santa picks it up within about a minute.")
+
+
+def summarise(lines):
+    counts = collections.Counter()
+    for line in lines:
+        if "action=FILE_ACCESS|" not in line:
+            continue
+        get = lambda key: (re.search(rf"\|{key}=([^|]*)", line) or [None, "?"])[1]
+        path = get("path")
+        where = path if path.count("/") <= 4 else "/".join(path.split("/")[:5]) + "/..."
+        counts[(get("decision"), get("processpath"), where.replace(HOME, "~", 1))] += 1
+    return counts
+
+
+def report():
+    if os.environ.get("FSGUARD_ACTIVE"):
+        die("run this from an unguarded terminal; sudo is blocked in guarded ones")
+    out = subprocess.run(["/usr/bin/sudo", "/bin/cat", LOG], stdout=subprocess.PIPE,
+                         check=True).stdout.decode(errors="replace")
+    counts = summarise(out.splitlines())
+    if not counts:
+        print("Nothing outside the allowlist has been logged.")
+    for (decision, proc, where), n in counts.most_common():
+        print(f"{n:6}  {decision:12}  {where}\n{'':22}by {proc}")
+
+
+def main():
+    cmd, *args = sys.argv[1:] or ["help"]
+    if cmd == "check" and args:
+        rules = rule_paths()
+        for a in args:
+            p = os.path.realpath(os.path.expanduser(a))
+            print(f"{lookup(p, rules):12} {p}")
+    elif cmd == "build":
+        build()
+    elif cmd == "apply" and len(args) == 1:
+        apply(args[0])
+    elif cmd == "report":
+        report()
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ("help", "-h", "--help") else 2)
+
+
+try:
+    main()
+except subprocess.CalledProcessError as e:
+    sys.exit(e.returncode)
+except OSError as e:
+    die(e)

@@ -1,0 +1,91 @@
+#!/bin/zsh -f
+# Tests fsguard and santa-rules against a throwaway home folder.
+# Needs no password, and changes nothing outside a temp folder.
+REPO=${0:A:h:h}
+[[ -z ${FSGUARD_ACTIVE-} ]] || { print -u2 "run the tests outside the guard"; exit 2 }
+TMP=$(mktemp -d) && TMP=${TMP:A} || exit 1
+trap 'rm -rf $TMP' EXIT
+export HOME=$TMP/home
+G=$HOME/tools/guard
+mkdir -p $HOME/{Developer,secret,"we ird(1)"} $G && cd $HOME || exit 1
+print keep > secret/f; print one > single.txt; print 'export A=1' > .zshrc
+cp $REPO/{fsguard,santa-rules} $G/
+print -rl -- '~/Developer' '~/tools' '~/we ird(1)' '~/single.txt' '~/.hist*' '~/Later' /dev > $G/allow.conf
+print -r -- '~/Library/Preferences' > $G/santa-allow.conf
+cp $G/allow.conf $TMP/allow.good
+pass=0 fail=0
+
+result() { # name, passed?, detail
+  if [[ $2 == 1 ]]; then (( ++pass )); else (( ++fail )); print -r -- "FAIL: $1 ${3-}"; fi
+}
+guarded() { # allow|deny, name, command
+  local out rc ok=0
+  out=$($G/fsguard run -- /bin/zsh -f -c $3 2>&1); rc=$?
+  [[ $1 == allow && $rc == 0 || $1 == deny && $rc != 0 ]] && ok=1
+  result "$2 (expected $1)" $ok "rc=$rc $out"
+}
+decision() { # expected, path
+  local out=$($G/santa-rules check $2 2>&1)
+  [[ $out == $1\ * ]]; result "santa: $2 is $1" $(( ! $? )) "$out"
+}
+
+guarded allow 'write in allowed folder'   'print x > Developer/a'
+guarded allow 'delete in allowed folder'  'rm Developer/a'
+guarded allow 'special characters'        'print x > "we ird(1)/a"'
+guarded allow 'prefix entry'              'print x > .hist.new && mv .hist.new .hist'
+guarded allow 'atomic save of one file'   'print x > Developer/s && mv Developer/s single.txt'
+guarded allow 'create an allowed folder'  'mkdir Later && print x > Later/a'
+guarded allow 'ps still works'            '/bin/ps -p 1'
+guarded deny  'new file in home'          'print x > stray'
+guarded deny  'new folder in home'        'mkdir straydir'
+guarded deny  'edit .zshrc'               'print x >> .zshrc'
+guarded deny  'overwrite'                 'print x > secret/f'
+guarded deny  'delete'                    'rm -f secret/f'
+guarded deny  'chmod'                     'chmod 777 secret/f'
+guarded deny  'extended attribute'        'xattr -w a b secret/f'
+guarded deny  'move out of a blocked folder' 'mv secret/f Developer/f'
+guarded deny  'move into a blocked folder' 'print x > Developer/m && mv Developer/m secret/m'
+guarded deny  'write through a symlink'   'ln -s $HOME/secret Developer/l && print x > Developer/l/z'
+guarded deny  'write through a hard link' 'ln $HOME/secret/f Developer/h && print x > Developer/h'
+guarded deny  'swap an allowed folder'    'mv Developer tools/D2'
+guarded deny  'symlink as allowed folder' 'rm -rf Later; ln -s / Later'
+guarded deny  'edit the allowlist'        'print / >> tools/guard/allow.conf'
+guarded deny  'move the guard'            'mv tools/guard tools/g2'
+guarded deny  'move a parent of the guard' 'mv tools Developer/t'
+guarded deny  'delete the guard'          'rm -rf tools/guard'
+guarded deny  'grandchild process'        '/bin/sh -c "/bin/sh -c \"echo x > stray\""'
+guarded deny  'nested guard'              '$HOME/tools/guard/fsguard run -- /usr/bin/touch stray'
+guarded deny  'nested guard, marker unset' 'env -u FSGUARD_ACTIVE $HOME/tools/guard/fsguard run -- /usr/bin/touch stray'
+guarded deny  'sudo'                      '/usr/bin/sudo -V'
+[[ $(<secret/f) == keep && ! -e stray && ! -e straydir ]]; result 'nothing leaked' $(( ! $? ))
+
+decision blocked  $HOME/x
+decision allowed  $HOME/Developer/a
+decision blocked  $HOME/Developer-other/a
+decision allowed  $HOME/.hist.tmp
+decision allowed  $HOME/Library/Preferences/a
+decision blocked  $HOME/Library/LaunchAgents/a
+decision blocked  $G/allow.conf
+decision blocked  /Library/LaunchDaemons/a
+
+for entry in / '~' '~/*' '/*' relative; do
+  { cat $TMP/allow.good; print -r -- $entry } > $G/allow.conf
+  $G/fsguard list >/dev/null 2>&1; result "fsguard refuses '$entry'" $(( $? != 0 ))
+  $G/santa-rules check x >/dev/null 2>&1; result "santa-rules refuses '$entry'" $(( $? != 0 ))
+done
+cp $TMP/allow.good $G/allow.conf
+
+$G/santa-rules build >/dev/null && plutil -lint -s $G/santa-rules.plist $G/santa.mobileconfig
+result 'santa files are valid' $(( ! $? ))
+
+cp .zshrc $TMP/zshrc.before
+$G/fsguard install >/dev/null; result 'install' $(( ! $? ))
+out=$(/bin/zsh -i -c 'print A=$A active=$FSGUARD_ACTIVE $1; touch stray' zsh 'an arg' 2>/dev/null)
+[[ $out == *'A=1 active=1 an arg'* && ! -e stray ]]; result 'hook guards new shells' $(( ! $? )) $out
+mv $G/allow.conf $G/off
+out=$(/bin/zsh -i -c 'print active=$FSGUARD_ACTIVE.' 2>&1); mv $G/off $G/allow.conf
+[[ $out == *'NOT ACTIVE'*'active=.'* ]]; result 'broken guard still gives a shell' $(( ! $? )) $out
+$G/fsguard uninstall >/dev/null && cmp -s .zshrc $TMP/zshrc.before; result 'uninstall' $(( ! $? ))
+
+print "$pass passed, $fail failed"
+(( fail == 0 ))

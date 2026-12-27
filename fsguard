@@ -1,0 +1,202 @@
+#!/bin/zsh -f
+# fsguard: block filesystem writes outside the folders listed in allow.conf.
+#
+# Uses the macOS kernel sandbox (sandbox-exec), so it covers a process and
+# everything it spawns, in any language. It does not cover processes started
+# outside it, such as Finder and other GUI apps.
+emulate -R zsh
+setopt no_unset pipe_fail extended_glob
+
+readonly SELF=${0:A}
+readonly DIR=${SELF:h}
+readonly CONF=$DIR/allow.conf
+readonly HOME_REAL=${HOME:A}
+readonly MARK_BEGIN='# >>> fsguard >>>'
+readonly MARK_END='# <<< fsguard <<<'
+
+die() { print -ru2 -- "fsguard: $*"; exit 1 }
+
+usage() {
+  cat <<'USAGE'
+usage: fsguard <command>
+  shell                open a guarded shell
+  run -- CMD [ARGS]    run one command guarded
+  check PATH...        say whether a guarded process may write to PATH
+  list                 show the resolved allowlist
+  profile              print the generated sandbox profile
+  denied [5m]          show recently blocked writes (to see what to allow)
+  edit                 open the allowlist in TextEdit
+  install              guard every new interactive zsh (adds a hook to ~/.zshrc)
+  uninstall            remove that hook
+USAGE
+}
+
+# Quote a string as a sandbox profile literal.
+quote() {
+  local s=${1//\\/\\\\}
+  REPLY="\"${s//\"/\\\"}\""
+}
+
+# Quote a string as a regex matching paths that start with it.
+quote_prefix() {
+  local s=$1 out='' c
+  for c in ${(s::)s}; do
+    [[ $c == [][\\.^\$*+?\(\)\{\}\|] ]] && out+="\\"
+    out+=$c
+  done
+  REPLY="#\"^${out//\"/\\\"}\""
+}
+
+typeset -ga ROOTS PREFIXES
+load_conf() {
+  [[ -r $CONF ]] || die "no allowlist at $CONF (start with: cp allow.example.conf allow.conf)"
+  local line p n=0
+  ROOTS=() PREFIXES=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    (( ++n ))
+    line=${${line##[[:space:]]#}%%[[:space:]]#}
+    [[ -z $line || $line == \#* ]] && continue
+    p=$line
+    [[ $p == '~' || $p == '~/'* ]] && p=$HOME${p#\~}
+    [[ $p == /* ]] || die "$CONF:$n: not an absolute or ~ path: $line"
+    if [[ $p == *\* ]]; then
+      p=${p%\*}
+      [[ $p == *\** ]] && die "$CONF:$n: '*' is only supported at the end: $line"
+      [[ $p == */ ]] && die "$CONF:$n: drop the '/*' to allow a whole folder: $line"
+      # The kernel checks real paths, so resolve symlinks in the parent.
+      p=${${p:h}:A}/${p:t}; p=/${p##/#}
+      [[ $HOME_REAL/ == $p* ]] && die "$CONF:$n: too broad: $line"
+      PREFIXES+=$p
+    else
+      p=${p:A}
+      # Refuse / and any ancestor of the home folder: they'd allow everything.
+      [[ $p == / || $HOME_REAL/ == $p/* ]] && die "$CONF:$n: too broad: $line -> $p"
+      ROOTS+=$p
+    fi
+  done < $CONF
+  (( $#ROOTS )) || die "$CONF allows no folders"
+}
+
+build_profile() {
+  load_conf
+  local p a
+  local -aU ancestors
+  print -r -- '(version 1)'
+  print -r -- '(allow default)'
+  print -r -- '(deny file-write*)'
+  print -r -- '(allow file-write*'
+  for p in $ROOTS; do quote $p; print -r -- "  (subpath $REPLY)"; done
+  for p in $PREFIXES; do quote_prefix $p; print -r -- "  (regex $REPLY)"; done
+  print -r -- ')'
+
+  # Later rules win. An allowed folder can't itself be removed, renamed or
+  # created as a symlink, or it could be pointed somewhere else.
+  for p in $ROOTS; do
+    quote $p
+    # Single files stay replaceable, since editors save by renaming over them.
+    [[ -f $p ]] || print -r -- "(deny file-write-unlink (literal $REPLY))"
+    print -r -- "(deny file-write-create (require-all (literal $REPLY) (vnode-type SYMLINK)))"
+  done
+
+  # Guarded processes can't change the guard, nor move a folder above it.
+  quote $DIR
+  print -r -- "(deny file-write* (subpath $REPLY))"
+  a=$DIR
+  while [[ $a != / ]]; do ancestors+=$a; a=${a:h}; done
+  for a in $ancestors; do
+    quote $a; print -r -- "(deny file-write-unlink (literal $REPLY))"
+  done
+
+  # The sandbox refuses to run setuid programs. These two only read.
+  print -r -- '(allow process-exec* (with no-sandbox) (literal "/bin/ps") (literal "/usr/bin/top"))'
+}
+
+run_guarded() {
+  (( $# )) || die 'run: no command given'
+  # Sandboxes can't nest, and children are covered already.
+  [[ -n ${FSGUARD_ACTIVE-} ]] && exec "$@"
+  local profile
+  profile=$(build_profile) || exit 1
+  FSGUARD_ACTIVE=1 exec /usr/bin/sandbox-exec -p "$profile" "$@"
+}
+
+check() {
+  (( $# )) || die 'check: no path given'
+  load_conf
+  local arg p r ok rc=0
+  for arg in "$@"; do
+    p=${arg:A} ok=
+    for r in $ROOTS; do [[ $p == $r || $p == $r/* ]] && ok=1; done
+    for r in $PREFIXES; do [[ $p == $r* ]] && ok=1; done
+    [[ $p == $DIR || $p == $DIR/* ]] && ok=
+    if [[ -n $ok ]]; then print -r -- "allowed  $p"
+    else print -r -- "BLOCKED  $p"; rc=1; fi
+  done
+  return rc
+}
+
+need_unguarded() {
+  [[ -z ${FSGUARD_ACTIVE-} ]] ||
+    die "$1 can't run inside the guard. Edit ~/.zshrc by hand: open -e ~/.zshrc"
+}
+
+install_hook() {
+  need_unguarded install
+  local rc=$HOME/.zshrc self=${(qq)SELF}
+  [[ -f $rc ]] && grep -qF -- "$MARK_BEGIN" $rc && die "already installed in $rc"
+  # Prove the guard starts before every new terminal depends on it.
+  ( run_guarded /usr/bin/true ) || die 'the guard failed to start; not installing'
+  [[ -f $rc ]] && { cp -p $rc $rc.before-fsguard || die 'backup failed' }
+  local hook="$MARK_BEGIN
+# Restart this shell inside fsguard. If the guard is broken, warn and carry on.
+if [[ -z \${FSGUARD_ACTIVE-} ]]; then
+  if $self run -- /usr/bin/true; then
+    fsguard_login=(); [[ -o login ]] && fsguard_login=(-l)
+    if [[ -n \${ZSH_EXECUTION_STRING-} ]]; then
+      exec $self run -- /bin/zsh \$fsguard_login -i -c \"\$ZSH_EXECUTION_STRING\" zsh \"\$@\"
+    else
+      exec $self run -- /bin/zsh \$fsguard_login -i
+    fi
+  else
+    print -u2 'fsguard: NOT ACTIVE in this shell'
+  fi
+fi
+$MARK_END"
+  local old=''
+  [[ -f $rc ]] && old=$(<$rc)
+  # Written in place so a symlinked ~/.zshrc stays a symlink.
+  print -r -- "$hook"$'\n'"$old" > $rc || die "could not write $rc"
+  print -r -- "Installed in $rc (backup: $rc.before-fsguard). New terminals are guarded."
+}
+
+uninstall_hook() {
+  need_unguarded uninstall
+  local rc=$HOME/.zshrc new
+  [[ -f $rc ]] && grep -qF -- "$MARK_BEGIN" $rc || die "not installed in $rc"
+  grep -qF -- "$MARK_END" $rc || die "end marker missing in $rc; remove the block by hand"
+  new=$(awk -v b="$MARK_BEGIN" -v e="$MARK_END" \
+    '$0==b{skip=1} !skip{print} $0==e{skip=0}' $rc) || die 'could not read the hook'
+  print -r -- "$new" > $rc || die "could not write $rc"
+  print -r -- "Removed from $rc. Shells already open stay guarded."
+}
+
+denied() {
+  /usr/bin/log show --last ${1:-5m} --style compact \
+    --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "deny" AND eventMessage CONTAINS "file-write"' |
+    sed -nE 's/.*Sandbox: ([^ ]+) deny\([0-9]+\) (file-write[^ ]*) (.*)/\1  \2  \3/p' | sort | uniq -c | sort -rn
+}
+
+cmd=${1:-help}; (( $# )) && shift
+case $cmd in
+  shell)     run_guarded ${SHELL:-/bin/zsh} -i ;;
+  run)       [[ ${1-} == -- ]] && shift; run_guarded "$@" ;;
+  check)     check "$@" ;;
+  list)      load_conf; print -rl -- $ROOTS; (( $#PREFIXES )) && print -rl -- ${^PREFIXES}'*'; exit 0 ;;
+  profile)   build_profile ;;
+  denied)    denied "$@" ;;
+  edit)      open -e $CONF ;;
+  install)   install_hook ;;
+  uninstall) uninstall_hook ;;
+  help|-h|--help) usage ;;
+  *)         usage >&2; exit 2 ;;
+esac
