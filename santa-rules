@@ -1,15 +1,16 @@
 #!/usr/bin/python3 -I
-"""santa-rules: enforce the fsguard allowlist system-wide using Santa.
+"""santa-rules: block writes outside the folders in allow.conf, using Santa.
 
 usage: santa-rules <command>
-  check PATH...    say what a non-Apple app may do at PATH
+  check PATH...    say whether programs may write to PATH
   build            write santa-rules.plist and santa.mobileconfig for review
   apply audit      install the rules; only log what would be blocked
   apply enforce    install the rules; really block
   report           summarise what was (or would have been) blocked
 
-`apply` and `report` ask for your password. Apple's own programs are exempt,
-because macOS can't run without that; fsguard covers them in terminals.
+`apply` and `report` ask for your password. macOS's own background programs are
+exempt. Apple's command-line tools (cp, zsh, vim...) are held to the allowlist
+inside your home folder only, because installers need them elsewhere.
 """
 import collections, os, plistlib, re, subprocess, sys, tempfile
 
@@ -18,12 +19,29 @@ HOME = os.path.realpath(os.path.expanduser("~"))
 ROOT_DIR = "/Library/Application Support/fsguard"
 RULES = ROOT_DIR + "/santa-rules.plist"
 LOG = "/var/db/santa/santa.log"
+MESSAGE = "This folder isn't on your fsguard allowlist."
 
 # Folders where writes are blocked unless something more specific allows them.
 # Santa applies the longest matching path. Temp folders, /Applications and
 # /private/var aren't listed: apps or macOS itself write there all the time.
 BLOCKED = [HOME, "/Users/Shared", "/Library", "/private/etc", "/usr/local", "/opt",
-           HERE, ROOT_DIR]
+           ROOT_DIR]
+
+# Apple command-line tools that can write files, by signing ID (the part after
+# "com.apple." unless noted). To look one up: codesign -dv /usr/bin/NAME
+# Shells are here because `echo x > file` is written by the shell itself.
+APPLE_TOOLS = """
+    zsh bash sh dash ksh csh
+    cp mv unlink ln mkdir rmdir mkfifo mktemp dd touch truncate install ditto
+    trash find tee split csplit sort uniq rsync scp sftp tftp curl nscurl
+    sed awk ed patch vim pico mg more xxd base64 bintrans
+    bsdtar pax cpio zip zipinfo unzipsfx gzip zcat bunzip2 bzip2recover compress
+    compression_tool aa aea xar xip hdiutil mkbom pkgbuild productbuild
+    perl perl5 ruby expect osascript osacompile sqlite3 openssl screen script
+    defaults PlistBuddy Foundation.plutil sips textutil tiffutil iconutil
+    afconvert screencapture quicklook.qlmanage
+""".split()
+APPLE_TOOL_IDS = ["com.apple." + t for t in APPLE_TOOLS] + ["com.tcltk.tclsh"]
 
 
 def die(msg):
@@ -67,7 +85,7 @@ def rule_paths():
     # Santa matches prefixes as plain text, so folders need a trailing slash or
     # ~/Developer would also match ~/Developer-other.
     rules = {(b + "/", True): "blocked" for b in BLOCKED}
-    for path, pattern in read_conf("allow.conf") + read_conf("santa-allow.conf"):
+    for path, pattern in read_conf("allow.conf"):
         if not any(path.startswith(b + "/") for b in BLOCKED):
             continue  # nothing blocks it, so it needs no exception
         if pattern:
@@ -90,6 +108,34 @@ def lookup(path, rules):
     return rules[best] if best else "not covered"
 
 
+def outside_home():
+    """Return every folder that isn't the home folder or one of its parents.
+
+    Santa can limit a program to a list of folders, but can't say "anywhere but
+    here", so this names each sibling on the way down from / to the home folder.
+    """
+    out, parent = [], "/"
+    for part in HOME.strip("/").split("/"):
+        for name in sorted(os.listdir(parent)):
+            path = os.path.join(parent, name)
+            if name != part and os.path.isdir(path) and not os.path.islink(path):
+                if not re.search(r"[*?\[\]\\]", path):
+                    out.append((path + "/", True))
+        parent = os.path.join(parent, part)
+    return out
+
+
+def tool_paths():
+    """Return the (path, is_prefix) pairs Apple's command-line tools may write to."""
+    in_home = [k for k, v in rule_paths().items()
+               if v == "allowed" and k[0].startswith(HOME + "/")]
+    return sorted(set(in_home + outside_home()))
+
+
+def matches(path, keys):
+    return any(path.startswith(p) if prefix else path == p for p, prefix in keys)
+
+
 def policy(mode):
     rules = rule_paths()
 
@@ -104,7 +150,7 @@ def policy(mode):
             "fsguard-blocked": {
                 "Paths": paths("blocked"),
                 "Options": {**options, "RuleType": "PathsWithAllowedProcesses",
-                            "BlockMessage": "This folder isn't on your fsguard allowlist."},
+                            "BlockMessage": MESSAGE},
                 "Processes": [{"PlatformBinary": True},
                               {"TeamID": "ZMCG7MLDV9"}],  # Santa itself
             },
@@ -113,6 +159,14 @@ def policy(mode):
                 "Paths": paths("allowed"),
                 "Options": {**options, "RuleType": "PathsWithDeniedProcesses"},
                 "Processes": [],
+            },
+            # No pop-up here: the tool itself reports the error in the terminal.
+            "fsguard-apple-tools": {
+                "Paths": [{"Path": p, "IsPrefix": prefix} for p, prefix in tool_paths()],
+                "Options": {**options, "RuleType": "ProcessesWithAllowedPaths",
+                            "BlockMessage": MESSAGE, "EnableSilentMode": True},
+                "Processes": [{"SigningID": i, "PlatformBinary": True}
+                              for i in APPLE_TOOL_IDS],
             },
         },
     }
@@ -151,12 +205,37 @@ def build():
         print("wrote", os.path.join(HERE, name))
 
 
+def flatten(data):
+    """Return one readable line per path and program, for comparing two policies."""
+    lines = {f"mode: {data['Version']}"}
+    for name, item in data["WatchItems"].items():
+        for p in item["Paths"]:
+            lines.add(f"{name}: {p['Path']}{'...' if p['IsPrefix'] else ''}")
+        for p in item["Processes"]:
+            lines.add(f"{name}: applies to {p.get('SigningID') or p}")
+    return lines
+
+
+def show_changes(new):
+    try:
+        with open(RULES, "rb") as f:
+            old = flatten(plistlib.load(f))
+    except FileNotFoundError:
+        print("No rules installed yet.")
+        return
+    new = flatten(new)
+    changes = [("-", l) for l in sorted(old - new)] + [("+", l) for l in sorted(new - old)]
+    print("Changes to the installed rules:" if changes else "The installed rules are the same.")
+    for sign, line in changes:
+        print(f"  {sign} {line}")
+
+
 def apply(mode):
     if mode not in ("audit", "enforce"):
         die("usage: santa-rules apply audit|enforce")
-    if os.environ.get("FSGUARD_ACTIVE"):
-        die("run this from an unguarded terminal; sudo is blocked in guarded ones")
-    data = plistlib.dumps(policy(mode))
+    new = policy(mode)
+    show_changes(new)
+    data = plistlib.dumps(new)
     with tempfile.NamedTemporaryFile() as f:
         f.write(data)
         f.flush()
@@ -180,8 +259,6 @@ def summarise(lines):
 
 
 def report():
-    if os.environ.get("FSGUARD_ACTIVE"):
-        die("run this from an unguarded terminal; sudo is blocked in guarded ones")
     out = subprocess.run(["/usr/bin/sudo", "/bin/cat", LOG], stdout=subprocess.PIPE,
                          check=True).stdout.decode(errors="replace")
     counts = summarise(out.splitlines())
@@ -194,10 +271,14 @@ def report():
 def main():
     cmd, *args = sys.argv[1:] or ["help"]
     if cmd == "check" and args:
-        rules = rule_paths()
+        rules, tools = rule_paths(), tool_paths()
         for a in args:
             p = os.path.realpath(os.path.expanduser(a))
-            print(f"{lookup(p, rules):12} {p}")
+            verdict = "blocked" if lookup(p, rules) == "blocked" else "allowed"
+            note = ""
+            if verdict == "blocked" and matches(p, tools):
+                note = "  (except for Apple's own programs)"
+            print(f"{verdict:8} {p}{note}")
     elif cmd == "build":
         build()
     elif cmd == "apply" and len(args) == 1:
@@ -209,9 +290,10 @@ def main():
         sys.exit(0 if cmd in ("help", "-h", "--help") else 2)
 
 
-try:
-    main()
-except subprocess.CalledProcessError as e:
-    sys.exit(e.returncode)
-except OSError as e:
-    die(e)
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(e.returncode)
+    except OSError as e:
+        die(e)

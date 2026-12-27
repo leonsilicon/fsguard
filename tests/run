@@ -1,91 +1,142 @@
-#!/bin/zsh -f
-# Tests fsguard and santa-rules against a throwaway home folder.
-# Needs no password, and changes nothing outside a temp folder.
-REPO=${0:A:h:h}
-[[ -z ${FSGUARD_ACTIVE-} ]] || { print -u2 "run the tests outside the guard"; exit 2 }
-TMP=$(mktemp -d) && TMP=${TMP:A} || exit 1
-trap 'rm -rf $TMP' EXIT
-export HOME=$TMP/home
-G=$HOME/tools/guard
-mkdir -p $HOME/{Developer,secret,"we ird(1)"} $G && cd $HOME || exit 1
-print keep > secret/f; print one > single.txt; print 'export A=1' > .zshrc
-cp $REPO/{fsguard,santa-rules} $G/
-print -rl -- '~/Developer' '~/tools' '~/we ird(1)' '~/single.txt' '~/.hist*' '~/Later' /dev > $G/allow.conf
-print -r -- '~/Library/Preferences' > $G/santa-allow.conf
-cp $G/allow.conf $TMP/allow.good
-pass=0 fail=0
+#!/usr/bin/python3 -I
+"""Tests santa-rules with a throwaway home folder.
 
-result() { # name, passed?, detail
-  if [[ $2 == 1 ]]; then (( ++pass )); else (( ++fail )); print -r -- "FAIL: $1 ${3-}"; fi
-}
-guarded() { # allow|deny, name, command
-  local out rc ok=0
-  out=$($G/fsguard run -- /bin/zsh -f -c $3 2>&1); rc=$?
-  [[ $1 == allow && $rc == 0 || $1 == deny && $rc != 0 ]] && ok=1
-  result "$2 (expected $1)" $ok "rc=$rc $out"
-}
-decision() { # expected, path
-  local out=$($G/santa-rules check $2 2>&1)
-  [[ $out == $1\ * ]]; result "santa: $2 is $1" $(( ! $? )) "$out"
-}
+Needs no password and doesn't run Santa: it evaluates the generated rules the
+way Santa 2026.11's source does (longest prefix wins, then the process list).
+"""
+import importlib.machinery, importlib.util, contextlib, glob, io, os, plistlib, re
+import shutil, subprocess, sys, tempfile
 
-guarded allow 'write in allowed folder'   'print x > Developer/a'
-guarded allow 'delete in allowed folder'  'rm Developer/a'
-guarded allow 'special characters'        'print x > "we ird(1)/a"'
-guarded allow 'prefix entry'              'print x > .hist.new && mv .hist.new .hist'
-guarded allow 'atomic save of one file'   'print x > Developer/s && mv Developer/s single.txt'
-guarded allow 'create an allowed folder'  'mkdir Later && print x > Later/a'
-guarded allow 'ps still works'            '/bin/ps -p 1'
-guarded deny  'new file in home'          'print x > stray'
-guarded deny  'new folder in home'        'mkdir straydir'
-guarded deny  'edit .zshrc'               'print x >> .zshrc'
-guarded deny  'overwrite'                 'print x > secret/f'
-guarded deny  'delete'                    'rm -f secret/f'
-guarded deny  'chmod'                     'chmod 777 secret/f'
-guarded deny  'extended attribute'        'xattr -w a b secret/f'
-guarded deny  'move out of a blocked folder' 'mv secret/f Developer/f'
-guarded deny  'move into a blocked folder' 'print x > Developer/m && mv Developer/m secret/m'
-guarded deny  'write through a symlink'   'ln -s $HOME/secret Developer/l && print x > Developer/l/z'
-guarded deny  'write through a hard link' 'ln $HOME/secret/f Developer/h && print x > Developer/h'
-guarded deny  'swap an allowed folder'    'mv Developer tools/D2'
-guarded deny  'symlink as allowed folder' 'rm -rf Later; ln -s / Later'
-guarded deny  'edit the allowlist'        'print / >> tools/guard/allow.conf'
-guarded deny  'move the guard'            'mv tools/guard tools/g2'
-guarded deny  'move a parent of the guard' 'mv tools Developer/t'
-guarded deny  'delete the guard'          'rm -rf tools/guard'
-guarded deny  'grandchild process'        '/bin/sh -c "/bin/sh -c \"echo x > stray\""'
-guarded deny  'nested guard'              '$HOME/tools/guard/fsguard run -- /usr/bin/touch stray'
-guarded deny  'nested guard, marker unset' 'env -u FSGUARD_ACTIVE $HOME/tools/guard/fsguard run -- /usr/bin/touch stray'
-guarded deny  'sudo'                      '/usr/bin/sudo -V'
-[[ $(<secret/f) == keep && ! -e stray && ! -e straydir ]]; result 'nothing leaked' $(( ! $? ))
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+passed = failed = 0
 
-decision blocked  $HOME/x
-decision allowed  $HOME/Developer/a
-decision blocked  $HOME/Developer-other/a
-decision allowed  $HOME/.hist.tmp
-decision allowed  $HOME/Library/Preferences/a
-decision blocked  $HOME/Library/LaunchAgents/a
-decision blocked  $G/allow.conf
-decision blocked  /Library/LaunchDaemons/a
 
-for entry in / '~' '~/*' '/*' relative; do
-  { cat $TMP/allow.good; print -r -- $entry } > $G/allow.conf
-  $G/fsguard list >/dev/null 2>&1; result "fsguard refuses '$entry'" $(( $? != 0 ))
-  $G/santa-rules check x >/dev/null 2>&1; result "santa-rules refuses '$entry'" $(( $? != 0 ))
-done
-cp $TMP/allow.good $G/allow.conf
+def test(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        print(f"FAIL: {name} {detail}")
 
-$G/santa-rules build >/dev/null && plutil -lint -s $G/santa-rules.plist $G/santa.mobileconfig
-result 'santa files are valid' $(( ! $? ))
 
-cp .zshrc $TMP/zshrc.before
-$G/fsguard install >/dev/null; result 'install' $(( ! $? ))
-out=$(/bin/zsh -i -c 'print A=$A active=$FSGUARD_ACTIVE $1; touch stray' zsh 'an arg' 2>/dev/null)
-[[ $out == *'A=1 active=1 an arg'* && ! -e stray ]]; result 'hook guards new shells' $(( ! $? )) $out
-mv $G/allow.conf $G/off
-out=$(/bin/zsh -i -c 'print active=$FSGUARD_ACTIVE.' 2>&1); mv $G/off $G/allow.conf
-[[ $out == *'NOT ACTIVE'*'active=.'* ]]; result 'broken guard still gives a shell' $(( ! $? )) $out
-$G/fsguard uninstall >/dev/null && cmp -s .zshrc $TMP/zshrc.before; result 'uninstall' $(( ! $? ))
+def santa(policy, path, signing_id=None, platform=False):
+    """Return whether Santa would let this program write to path."""
+    hit = lambda p: path.startswith(p["Path"]) if p["IsPrefix"] else path == p["Path"]
+    is_proc = lambda ps: any(
+        (not p.get("PlatformBinary") or platform) and "TeamID" not in p
+        and p.get("SigningID", signing_id) == signing_id for p in ps)
+    data = []
+    for item in policy["WatchItems"].values():
+        kind, listed = item["Options"]["RuleType"], is_proc(item["Processes"])
+        if kind == "ProcessesWithAllowedPaths":
+            if listed and not any(map(hit, item["Paths"])):
+                return False
+        else:
+            data += [(len(p["Path"]), listed == (kind == "PathsWithAllowedProcesses"))
+                     for p in item["Paths"] if hit(p)]
+    return max(data)[1] if data else True
 
-print "$pass passed, $fail failed"
-(( fail == 0 ))
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = os.path.join(os.path.realpath(tmp), "home")
+    tool = os.path.join(home, "tools/santa-rules")
+    for d in ("Developer", "we ird(1)", "tools", "other"):
+        os.makedirs(os.path.join(home, d))
+    open(os.path.join(home, "single.txt"), "w").close()
+    shutil.copy(os.path.join(REPO, "santa-rules"), tool)
+    conf = os.path.join(home, "tools/allow.conf")
+    good = "# comment\n\n~/Developer\n~/we ird(1)\n~/single.txt\n~/.hist*\n~/Later\n/usr/local/bin\n"
+
+    def run(*args, text=good):
+        if text is not None:
+            with open(conf, "w") as f:
+                f.write(text)
+        return subprocess.run([tool, *args], env={"HOME": home}, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    r = run("check", "x", text=None)
+    test("missing allowlist explains itself", r.returncode and "cp allow.example.conf" in r.stdout)
+    r = run("build")
+    test("build", r.returncode == 0, r.stdout)
+    for f in ("santa-rules.plist", "santa.mobileconfig"):
+        test(f"{f} is valid", not subprocess.call(
+            ["/usr/bin/plutil", "-lint", "-s", os.path.join(home, "tools", f)]))
+    with open(os.path.join(home, "tools/santa-rules.plist"), "rb") as f:
+        policy = plistlib.load(f)
+
+    app, cp = ("com.example.app", False), ("com.apple.cp", True)
+    zsh, daemon = ("com.apple.zsh", True), ("com.apple.cfprefsd", True)
+    fake = ("com.apple.cp", False)  # not Apple's, just using the name
+    for path, want in {
+        "~/Developer/a": True, "~/Developer/a/b": True, "~/we ird(1)/a": True,
+        "~/single.txt": True, "~/.hist.new": True, "~/Later": True, "~/Later/a": True,
+        "~/x": False, "~/Developer": False, "~/Developer-other/a": False,
+        "~/single.txt.bak": False, "~/.zshrc": False, "~/other/a": False,
+        "~/Library/LaunchAgents/a": False, "/usr/local/bin/a": True,
+    }.items():
+        full = path.replace("~", home, 1)
+        for who in (app, cp, zsh, fake):
+            test(f"{who} writing {path}", santa(policy, full, *who) == want, f"expected {want}")
+        test(f"macOS writing {path}", santa(policy, full, *daemon))
+        out = run("check", full).stdout
+        test(f"check {path}", out.startswith("allowed" if want else "blocked"), out)
+    for path in ("/Library/LaunchDaemons/a", "/private/etc/hosts", "/opt/a", "/usr/local/lib/a",
+                 "/Users/Shared/a", "/Library/Application Support/fsguard/santa-rules.plist"):
+        test(f"app writing {path}", not santa(policy, path, *app))
+        test(f"cp writing {path}", santa(policy, path, *cp))
+    for path in ("/Applications/a", "/private/tmp/a", "/private/var/db/a", "/dev/null",
+                 "/Volumes/USB/a"):
+        test(f"anyone writing {path}", santa(policy, path, *app) and santa(policy, path, *cp))
+
+    for bad in ("/", "~", "~/", "/Users", "/Library", "/Lib*", "/opt", "/etc", "~/*", "/*",
+                "~/we*ird/x", "~/a[1]", "relative", home[:-1] + "*"):
+        test(f"refuses '{bad}'", run("build", text=good + bad + "\n").returncode != 0)
+
+    os.environ["HOME"] = home
+    run("build")
+    loader = importlib.machinery.SourceFileLoader("santa_rules", tool)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("santa_rules", loader))
+    loader.exec_module(mod)
+
+    audit, enforce = mod.policy("audit"), mod.policy("enforce")
+    test("audit only logs", all(w["Options"]["AuditOnly"] for w in audit["WatchItems"].values()))
+    test("enforce blocks", not any(w["Options"]["AuditOnly"] for w in enforce["WatchItems"].values()))
+
+    mod.RULES = os.path.join(home, "installed.plist")
+    with open(mod.RULES, "wb") as f:
+        plistlib.dump(audit, f)
+    with open(conf, "a") as f:
+        f.write("~/other\n")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        mod.show_changes(mod.policy("audit"))
+    test("apply shows new folders", f"+ fsguard-allowed: {home}/other/..." in out.getvalue(),
+         out.getvalue())
+
+    line = ("I santad: action=FILE_ACCESS|policy_version=v|policy_name=p|path=%s|access_type=CREATE"
+            "|decision=AUDIT_ONLY|operation_id=x|pid=1|process=App|processpath=/Applications/A B.app/App|uid=1")
+    counts = mod.summarise([line % "/etc/a", line % "/etc/a", "action=EXEC|x"])
+    test("report", counts == {("AUDIT_ONLY", "/Applications/A B.app/App", "/etc/a"): 2}, counts)
+
+    # Every listed tool must exist, or a typo would silently leave a gap.
+    def compiled(path):  # codesign stops at the first script in a batch
+        try:
+            with open(path, "rb") as f:
+                return f.read(4) in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe")
+        except OSError:
+            return False
+
+    files = [f for d in ("/bin", "/usr/bin", "/usr/sbin") for f in glob.glob(d + "/*")
+             if compiled(f)] + ["/usr/libexec/PlistBuddy"]
+    ids = set()
+    for i in range(0, len(files), 200):
+        info = subprocess.run(["/usr/bin/codesign", "-dv", *files[i:i + 200]], text=True,
+                              stderr=subprocess.PIPE).stderr
+        ids |= set(re.findall(r"^Identifier=(.*)$", info, re.M))
+    missing = set(mod.APPLE_TOOL_IDS) - ids
+    test("listed Apple tools exist", not missing, missing)
+
+print(f"{passed} passed, {failed} failed")
+sys.exit(failed > 0)
