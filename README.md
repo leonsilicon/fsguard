@@ -10,7 +10,7 @@ This is a guard rail against stray writes, not protection from malware. See [Lim
 
 ## Set up
 
-You need [Homebrew](https://brew.sh) and Apple's command line tools (`xcode-select --install`).
+You need [Homebrew](https://brew.sh) and [Bun](https://bun.sh) 1.4.5 or newer. There are no runtime dependencies.
 
 ```sh
 git clone https://github.com/leonsilicon/fsguard
@@ -62,7 +62,7 @@ Run `apply` again after changing it. Santa uses its own copy, owned by root, and
 
 ## Limits
 
-- **The list of Apple tools is written by hand.** It's `APPLE_TOOLS` in `santa-rules`. An Apple tool that can write files but isn't listed gets through.
+- **The list of Apple tools is written by hand.** It's `APPLE_TOOLS` in `src/policy.ts`. An Apple tool that can write files but isn't listed gets through.
 - **Other places aren't covered,** including `/Applications`, temp folders, `/private/var` and external drives.
 - **Permission and extended attribute changes aren't blocked.**
 - **It applies to you too.** While enforcing, `vim ~/.zshrc` is refused even with `sudo`. Use TextEdit, or switch to audit mode.
@@ -81,10 +81,12 @@ Then remove the "fsguard: Santa settings" profile in System Settings.
 ## Tests
 
 ```sh
-./tests/run
+bun install
+bun test
+bun run typecheck
 ```
 
-Needs no password. It checks the generated rules against a reimplementation of Santa's matching logic, but doesn't run Santa itself.
+The tests need no password. They check the generated rules against a reimplementation of Santa's matching logic, but don't run Santa itself.
 
 ## License
 
