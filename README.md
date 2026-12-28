@@ -45,7 +45,13 @@ Santa runs in Monitor mode, so it won't stop programs from launching. Run `vpx _
 ~/.claude.json*      anything starting with this, for files with .lock or .tmp siblings
 ```
 
-Setup creates `allow.conf` from `allow.example.conf`. Run `apply` again after changing it. Santa uses its own copy, owned by root, and `apply` shows what changed before asking for your password. Entries that would allow your whole home folder or all of `/Library` are refused.
+The list is `/etc/fsguard.conf`. Like `/etc/hosts`, only root can change it, so no program can allow itself more without your password:
+
+```sh
+sudo vim /etc/fsguard.conf
+```
+
+Setup creates it from `allow.example.conf`, or from `allow.conf` if you put one in this folder first. Run `apply` again after changing it, or [let fsguard do that](#apply-changes-automatically). Santa uses its own copy, and `apply` shows what changed. Entries that would allow your whole home folder or all of `/Library` are refused.
 
 | Command | |
 |---|---|
@@ -54,7 +60,18 @@ Setup creates `allow.conf` from `allow.example.conf`. Run `apply` again after ch
 | `vpx _fsguard build` | Write the rules and profile here for review |
 | `vpx _fsguard apply audit` | Install the rules, log-only |
 | `vpx _fsguard apply enforce` | Install the rules and block |
+| `vpx _fsguard watch on` | Apply the allowlist whenever it changes; `watch off` stops it |
 | `vpx _fsguard report` | Summarise what was, or would have been, blocked |
+
+### Apply changes automatically
+
+```sh
+vpx _fsguard watch on     # asks for your password once; `watch off` undoes it
+```
+
+From then on, saving `/etc/fsguard.conf` applies it within about a minute, in the mode that's installed. A notification shows what changed. If the file has a mistake, is empty or is missing, the old rules stay and the notification says why. The log is `/Library/Logs/fsguard.log`.
+
+The watcher runs as root, so it's a compiled copy of this code that only root can change, and it ignores an allowlist that others could have changed. After updating fsguard, run `vpx _fsguard` to update it too.
 
 ## What's covered
 
@@ -76,11 +93,12 @@ Setup creates `allow.conf` from `allow.example.conf`. Run `apply` again after ch
 ## Uninstall
 
 ```sh
+vpx _fsguard watch off
 curl -fsSL https://raw.githubusercontent.com/northpolesec/santa/2026.11/Conf/uninstall.sh | sudo bash
-sudo rm -r "/Library/Application Support/fsguard"
+sudo rm -r "/Library/Application Support/fsguard" /etc/fsguard.conf
 ```
 
-The first line is Santa's own uninstaller. If you installed Santa with Homebrew, use `brew uninstall --cask santa` instead. Then remove the "fsguard: Santa settings" profile in System Settings.
+The second line is Santa's own uninstaller. If you installed Santa with Homebrew, use `brew uninstall --cask santa` instead. Then remove the "fsguard: Santa settings" profile in System Settings.
 
 ## Tests
 

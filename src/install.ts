@@ -7,7 +7,8 @@ import { toPlist } from "./plist.ts";
 
 export const ROOT = dirname(import.meta.dir);
 export const HOME = realPath(homedir());
-export const ALLOWLIST = join(ROOT, "allow.conf");
+/** Only root can change it or the folder it's in, like /etc/hosts. The tests use another file. */
+export const ALLOWLIST = process.env.FSGUARD_ALLOWLIST ?? "/etc/fsguard.conf";
 
 export const loadRules = () => new Rules(HOME, readAllowlist(ALLOWLIST, HOME));
 

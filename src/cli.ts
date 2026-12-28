@@ -6,19 +6,24 @@ import { matches, PROFILE } from "./policy.ts";
 import { toPlist } from "./plist.ts";
 import { summarise } from "./report.ts";
 import { setup } from "./setup.ts";
+import { watchOff, watchOn } from "./watch.ts";
 
-const HELP = `fsguard: block writes outside the folders in allow.conf, using Santa.
+const HELP = `fsguard: block writes outside the folders in /etc/fsguard.conf, using Santa.
 
 usage: vpx _fsguard [command]
   (no command)     set everything up, or carry on where it stopped
   check PATH...    say whether programs may write to PATH
   apply audit      install the rules; only log what would be blocked
   apply enforce    install the rules; really block
+  watch on         apply /etc/fsguard.conf by itself whenever it changes
+  watch off        stop doing that
   report           summarise what was (or would have been) blocked
   build            write santa-rules.plist and santa.mobileconfig for review
 
-Setup, \`apply\` and \`report\` ask for your password. macOS's own background programs
-are exempt. Apple's command-line tools (cp, zsh, vim...) are held to the allowlist
+Setup, \`apply\`, \`watch\` and \`report\` ask for your password. To change the
+allowlist: sudo vim /etc/fsguard.conf
+
+macOS's own background programs are exempt. Apple's command-line tools (cp, zsh, vim...) are held to the allowlist
 inside your home folder only, because installers need them elsewhere.`;
 
 const SANTA_LOG = "/var/db/santa/santa.log";
@@ -59,6 +64,8 @@ async function dispatch([command, ...args]: string[]) {
   else if (command === "check" && args.length > 0) check(args);
   else if (command === "build" && args.length === 0) build();
   else if (command === "apply" && args.length === 1 && (mode === "audit" || mode === "enforce")) apply(mode);
+  else if (command === "watch" && args.length === 1 && mode === "on") await watchOn();
+  else if (command === "watch" && args.length === 1 && mode === "off") watchOff();
   else if (command === "report" && args.length === 0) report();
   else {
     console.log(HELP);

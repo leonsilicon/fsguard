@@ -27,7 +27,7 @@ function load(text = LIST) {
 }
 function cli(...args: string[]) {
   const result = Bun.spawnSync([process.execPath, join(tools, "_fsguard.ts"), ...args], {
-    env: { HOME: home }, stdout: "pipe", stderr: "pipe",
+    env: { HOME: home, FSGUARD_ALLOWLIST: conf }, stdout: "pipe", stderr: "pipe",
   });
   return { code: result.exitCode, out: result.stdout.toString() + result.stderr.toString() };
 }
@@ -150,7 +150,7 @@ test("report groups log lines", () => {
 
 test("command line", () => {
   rmSync(conf, { force: true });
-  expect(cli("check", "~/x")).toEqual({ code: 1, out: expect.stringContaining("cp allow.example.conf allow.conf") });
+  expect(cli("check", "~/x")).toEqual({ code: 1, out: expect.stringContaining("Run: vpx _fsguard") });
   writeFileSync(conf, LIST);
   expect(cli("check", "~/x", "~/Developer/a").out).toBe(`blocked  ${home}/x\nallowed  ${home}/Developer/a\n`);
   expect(cli("check", "/Library/LaunchDaemons/a").out).toContain("(except for Apple's own programs)");

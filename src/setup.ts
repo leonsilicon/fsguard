@@ -1,9 +1,10 @@
-import { copyFileSync, existsSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { UserError } from "./allowlist.ts";
 import { ALLOWLIST, apply, installedPolicy, loadRules, probe, ROOT, run, tempFolder } from "./install.ts";
 import { changes, INSTALLED_RULES, type Mode, PROFILE } from "./policy.ts";
 import { toPlist } from "./plist.ts";
+import { watching, watchOn, watchUpToDate } from "./watch.ts";
 
 export type Step = {
   title: string;
@@ -93,11 +94,14 @@ export async function setup() {
 
   const steps: Step[] = [
     {
-      title: "Allowlist",
+      title: "Allowlist (asks for your Mac password)",
       done: () => existsSync(ALLOWLIST),
       start: () => {
-        copyFileSync(join(ROOT, "allow.example.conf"), ALLOWLIST);
-        console.log("  Created allow.conf from the example. You can edit it any time.");
+        const own = join(ROOT, "allow.conf");
+        const from = existsSync(own) ? own : join(ROOT, "allow.example.conf");
+        run(["/usr/bin/sudo", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "644", from, ALLOWLIST]);
+        rmSync(own, { force: true }); // changing it would no longer do anything
+        console.log(`  ${from === own ? "Moved allow.conf" : "Copied the example"} to ${ALLOWLIST}. To change it: sudo vim ${ALLOWLIST}`);
       },
     },
     {
@@ -156,6 +160,10 @@ export async function setup() {
       timeout: 120,
     },
   ];
+  // Only if it's on already. Its program is a copy, so it doesn't follow changes to this repository.
+  if (watching()) {
+    steps.push({ title: "Update the allowlist watcher (asks for your Mac password)", done: watchUpToDate, start: watchOn });
+  }
 
   await runSteps(steps, { log: console.log, sleep: Bun.sleep, interactive: process.stdin.isTTY });
   if (mode === "enforce") {

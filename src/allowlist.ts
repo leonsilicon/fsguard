@@ -35,12 +35,13 @@ export function expandHome(path: string, home: string): string {
 
 export function readAllowlist(file: string, home: string): Entry[] {
   const name = basename(file);
-  if (!existsSync(file)) {
-    const example = name.replace(".conf", ".example.conf");
-    throw new UserError(`no ${name} in ${dirname(file)} (start with: cp ${example} ${name})`);
-  }
+  if (!existsSync(file)) throw new UserError(`there's no ${file} yet. Run: vpx _fsguard`);
+  return parseAllowlist(readFileSync(file, "utf8"), name, home);
+}
+
+export function parseAllowlist(text: string, name: string, home: string): Entry[] {
   const entries: Entry[] = [];
-  for (const [index, raw] of readFileSync(file, "utf8").split("\n").entries()) {
+  for (const [index, raw] of text.split("\n").entries()) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#")) continue;
     const bad = (why: string) => new UserError(`${name}:${index + 1}: ${why}: ${line}`);
