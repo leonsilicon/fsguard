@@ -93,6 +93,14 @@ describe("who can write where", () => {
     expect(santaAllows(policy, path, cp)).toBe(true);
   });
 
+  // Santa checks the option before the programs, and lets macOS cache an allowed open only without it.
+  test("reads are allowed everywhere, and cached in allowed folders", () => {
+    const { "fsguard-allowed": allowed, ...others } = policy.WatchItems;
+    expect(allowed!.Options).toMatchObject({ AllowReadAccess: false, RuleType: "PathsWithDeniedProcesses" });
+    expect(allowed!.Processes).toEqual([]);
+    for (const item of Object.values(others)) expect(item.Options.AllowReadAccess).toBe(true);
+  });
+
   test("audit only logs, enforce blocks", () => {
     const flags = (p: Policy) => Object.values(p.WatchItems).map((item) => item.Options.AuditOnly);
     expect(flags(rules.policy("audit"))).toEqual([true, true, true]);
@@ -135,6 +143,12 @@ test("changes lists what was added and removed", () => {
   expect(lines).toContain(`- fsguard-allowed: ${home}/Developer/...`);
   expect(lines).toContain("+ mode: fsguard-enforce");
   expect(changes(before, before)).toEqual([]);
+  const old = structuredClone(before);
+  old.WatchItems["fsguard-allowed"]!.Options.AllowReadAccess = true;
+  expect(changes(old, before)).toEqual([
+    "- fsguard-allowed: AllowReadAccess = true",
+    "+ fsguard-allowed: AllowReadAccess = false",
+  ]);
 });
 
 test("report groups log lines", () => {

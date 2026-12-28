@@ -112,10 +112,12 @@ export class Rules {
           Options: { ...options, RuleType: "PathsWithAllowedProcesses", BlockMessage: MESSAGE },
           Processes: [{ PlatformBinary: true }, { TeamID: SANTA_TEAM_ID }],
         },
-        // "Deny these processes" with no processes listed: everyone may write.
+        // "Deny these processes" with no processes listed: everyone may read and write.
+        // AllowReadAccess is off because it would allow nothing more, and Santa doesn't
+        // let macOS cache what it allows for that reason: it would be asked about every open.
         "fsguard-allowed": {
           Paths: this.allowed,
-          Options: { ...options, RuleType: "PathsWithDeniedProcesses" },
+          Options: { ...options, AllowReadAccess: false, RuleType: "PathsWithDeniedProcesses" },
           Processes: [],
         },
         // No pop-up here: the tool itself reports the error in the terminal.
@@ -180,11 +182,14 @@ export const PROFILE = {
   PayloadDescription: "Points Santa at the fsguard file access rules.",
 };
 
-/** Describe what changed between two policies, one line per path or program. */
+/** Describe what changed between two policies, one line per path, program or option. */
 export function changes(before: Policy, after: Policy): string[] {
   const lines = (policy: Policy) => {
     const out = new Set([`mode: ${policy.Version}`]);
     for (const [name, item] of Object.entries(policy.WatchItems)) {
+      for (const [key, value] of Object.entries(item.Options)) {
+        if (key !== "AuditOnly") out.add(`${name}: ${key} = ${value}`); // the mode says this
+      }
       for (const p of item.Paths) out.add(`${name}: ${p.Path}${p.IsPrefix ? "..." : ""}`);
       for (const p of item.Processes) out.add(`${name}: applies to ${p.SigningID ?? JSON.stringify(p)}`);
     }

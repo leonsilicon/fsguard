@@ -88,7 +88,7 @@ The watcher runs as root, so it's a compiled copy of this code that only root ca
 - **Permission and extended attribute changes aren't blocked.**
 - **It applies to you too.** While enforcing, `vim ~/.zshrc` is refused even with `sudo`. Use TextEdit, or switch to audit mode.
 - **On a shared Mac,** rules cover the home folder of whoever ran `apply`. Run it again after adding a user, or Apple's command-line tools will be blocked in the new home folder.
-- **It can slow down builds,** because Santa checks every file opened in the covered folders.
+- **It can slow down builds,** because Santa checks files opened in the covered folders. In allowed folders macOS can cache its answer, but not for Apple's command-line tools.
 
 ## Uninstall
 
