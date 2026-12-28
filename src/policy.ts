@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { type Entry, WILDCARD } from "./allowlist.ts";
+import { type Entry, UserError, WILDCARD } from "./allowlist.ts";
 
 export type Mode = "audit" | "enforce";
 export type Verdict = "blocked" | "allowed";
@@ -40,13 +40,21 @@ const APPLE_APPS = ["com.apple.finder", "com.apple.TextEdit"];
 /** Files that macOS itself keeps directly in the home folder. */
 const SYSTEM_FILES = [".CFUserTextEncoding", ".DS_Store", ".localized"];
 
-/** How many characters of a new name have to differ from every allowed name for it to be blocked. */
-const HOME_DEPTH = 3; // most names there start with the same dot
-const DEPTH = 1;
-const NAME = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- "];
-const FIRST = [...NAME, ..."!\"#$%&'()+,:;<=>@^`{|}~"]; // without the characters Santa expands
+/**
+ * macOS lets one program watch about 3,900 paths. Santa only logs the ones that
+ * don't fit ("per-client path mute limit reached") and says the rules are loaded.
+ */
+export const MAX_WATCHED = 3500;
+/**
+ * How many characters of a new name directly in the home folder have to differ from
+ * every allowed name for it to be blocked. Elsewhere it's 1. Lower if too many are needed.
+ */
+const HOME_DEPTHS = [3, 2, 1];
+const LOWER = [..."abcdefghijklmnopqrstuvwxyz0123456789._-"];
+const NAME = [...LOWER, ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ "];
+const PUNCTUATION = [..."!\"#$%&'()+,:;<=>@^`{|}~"]; // without the characters Santa expands
 /** What a copy or variant of an allowed folder is usually called: Developer-old, Developer2. */
-const SUFFIX = [..."-_. 0123456789"];
+const SUFFIX = [..."-_. 12"];
 
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const byPlace = (a: Place, b: Place) =>
@@ -95,11 +103,15 @@ export class Rules {
     const library = join(home, "Library");
     const system = SYSTEM_FILES.map((name) => ({ Path: join(home, name), IsPrefix: false }));
     const free = [...this.allowed, ...system, { Path: `${library}/`, IsPrefix: true }];
-    this.home = around(home, free, HOME_DEPTH).filter((place) => !this.allows(place.Path)).sort(byPlace);
     this.system = [
       ...system.filter((place) => !this.allows(place.Path)),
       ...[library, ...folders.filter((dir) => dir !== home)].flatMap((dir) => around(dir, this.allowed)),
     ].sort(byPlace);
+    const homes = HOME_DEPTHS.map((depth) =>
+      around(home, free, depth).filter((place) => !this.allows(place.Path)).sort(byPlace));
+    const fits = homes.find((places) => places.length + this.system.length <= MAX_WATCHED);
+    if (!fits) throw new UserError("the allowlist needs more rules than macOS can hold. Allow fewer, larger folders");
+    this.home = fits;
   }
 
   private allows(path: string) {
@@ -140,8 +152,8 @@ export class Rules {
   }
 }
 
-/** Cover everything in a folder except the allowed places. */
-function around(folder: string, allowed: Place[], depth = DEPTH): Place[] {
+/** Cover everything in a folder except the allowed places. Without a depth, new names are only told apart by their first character. */
+function around(folder: string, allowed: Place[], depth?: number): Place[] {
   const root = `${folder}/`;
   const inside = allowed.filter((place) => place.Path.startsWith(root) && place.Path !== root);
   if (inside.length === 0) return [{ Path: root, IsPrefix: true }];
@@ -153,23 +165,29 @@ function around(folder: string, allowed: Place[], depth = DEPTH): Place[] {
   const patterns = inside.filter(({ Path, IsPrefix }) => IsPrefix && !Path.slice(root.length).includes("/"));
   const block = (start: string) => {
     const path = root + start;
-    if (start === "..") return; // Santa doesn't expect a path to end in /. or /..
-    if (start === "." && !names.some((name) => name.startsWith("."))) return NAME.forEach((next) => block(start + next));
+    if (start === "." || start === "..") return; // Santa doesn't expect a path to end in /. or /..
     if (names.some((name) => name.startsWith(start)) || patterns.some((p) => path.startsWith(p.Path))) return;
     if (!covered(path)) places.push({ Path: path, IsPrefix: true });
   };
-  for (let length = 0; length < depth; length++) {
-    const starts = new Set(names.filter((name) => name.length >= length).map((name) => name.slice(0, length)));
-    for (const start of starts) for (const next of length === 0 ? FIRST : NAME) block(start + next);
-  }
-  for (const name of names) for (const next of SUFFIX) block(name + next);
-
-  // ~/.npm, when only ~/.npmrc is allowed
-  for (const name of names) {
-    for (let length = 1; length < name.length; length++) {
-      const path = root + name.slice(0, length);
-      if (path === `${root}.` || names.includes(name.slice(0, length)) || covered(path) || patterns.some((p) => path.startsWith(p.Path))) continue;
-      places.push({ Path: path, IsPrefix: false }, { Path: `${path}/`, IsPrefix: true });
+  for (const next of depth ? [...NAME, ...PUNCTUATION] : NAME) block(next);
+  if (depth) {
+    for (let length = 1; length < depth; length++) {
+      const starts = new Set(names.filter((name) => name.length >= length).map((name) => name.slice(0, length)));
+      for (const start of starts) {
+        // Deeper than two characters it's only worth it for dotfiles, which all start the same.
+        if (length === 1) for (const next of NAME) block(start + next);
+        else if (start.startsWith(".")) for (const next of LOWER) block(start + next);
+      }
+    }
+    for (const name of names) for (const next of SUFFIX) block(name + next);
+    // ~/.npm, when only ~/.npmrc is allowed
+    for (const name of names) {
+      for (let length = 1; length < name.length; length++) {
+        const start = name.slice(0, length);
+        const path = root + start;
+        if (start === "." || names.includes(start) || covered(path) || patterns.some((p) => path.startsWith(p.Path))) continue;
+        places.push({ Path: path, IsPrefix: false }, { Path: `${path}/`, IsPrefix: true });
+      }
     }
   }
 

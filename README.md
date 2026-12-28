@@ -83,11 +83,11 @@ The watcher runs as root, so it's a compiled copy of this code that only root ca
 
 ### Why the rules are a list of names
 
-Santa has to answer for every file opened in a folder it watches, and allowing `~/Developer` inside a watched home folder doesn't take it out of that. So fsguard never watches a folder that contains something allowed. It watches the beginnings of names that nothing on the list starts with, such as `~/o`, and what's already there. Opening files in allowed folders then shouldn't involve Santa at all.
+Santa has to answer for every file opened in a folder it watches, and allowing `~/Developer` inside a watched home folder doesn't take it out of that. So fsguard never watches a folder that contains something allowed. It watches the beginnings of names that nothing on the list starts with, such as `~/o`, and what's already there. Opening files in allowed folders then doesn't involve Santa. macOS can watch about 3,900 paths this way, so fsguard stays under 3,500 and looks at fewer characters of each name if your list needs it.
 
 ## Limits
 
-- **Some new names get through** because they start too much like an allowed one: with `~/Developer` allowed, `~/Devil` isn't blocked, but `~/Developer-old`, `~/Developer2` and `~/Dev` are. Names that start with an accented letter or an emoji get through too. `check` tells you. What's there when you run `apply` is always covered.
+- **Some new names get through** because they start too much like an allowed one: with `~/Developer` allowed, `~/Devil` isn't blocked, but `~/Developer-old`, `~/Developer2` and `~/Dev` are. Names that start with an accented letter or an emoji get through too, and so do new hidden names (`.name`) directly in the folders outside your home folder. `check` tells you. What's there when you run `apply` is always covered.
 - **Other places aren't covered,** including `/Applications`, temp folders, `/private/var` and external drives.
 - **Permission and extended attribute changes aren't blocked.**
 - **It applies to you too.** While enforcing, `vim ~/.zshrc` is refused even with `sudo`. Use TextEdit, or switch to audit mode.

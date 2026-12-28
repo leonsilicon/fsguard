@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readAllowlist, realPath } from "../src/allowlist.ts";
 import { toPlist } from "../src/plist.ts";
-import { changes, matches, type Policy, PROFILE, Rules } from "../src/policy.ts";
+import { changes, matches, MAX_WATCHED, type Policy, PROFILE, Rules } from "../src/policy.ts";
 import { summarise } from "../src/report.ts";
 
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "fsguard-test-")));
@@ -101,6 +101,18 @@ describe("who can write where", () => {
     for (const name of ["Deve", "Devil"]) expect(rules.slipsThrough(join(home, name))).toBe(name === "Devil");
     for (const path of ["Developer/a", ".histx", "x"]) expect(rules.slipsThrough(join(home, path))).toBe(false);
     expect(rules.slipsThrough("/tmp/a")).toBe(false);
+  });
+
+  test("stays under what macOS can watch, with a long allowlist too", () => {
+    const size = (r: Rules) => r.home.length + r.system.length;
+    const letters = [..."abcdefghijklmnopqrstuvwxyz"];
+    const long = letters.flatMap((a) => ["ab", "cd"].map((b) => `~/.${a}${b}${a}`)).join("\n");
+    const many = load(`${LIST}${long}\n`);
+    expect(size(many)).toBeLessThanOrEqual(MAX_WATCHED);
+    expect(many.verdict(join(home, "orca"))).toBe("blocked");
+    const huge = letters.flatMap((a) => letters.map((b) => `~/.${a}${b}folder`)).join("\n");
+    expect(() => load(`${LIST}${huge}\n`)).toThrow("more rules than macOS can hold");
+    load();
   });
 
   test("audit only logs, enforce blocks", () => {
