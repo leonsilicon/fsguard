@@ -2,7 +2,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, rea
 import { join } from "node:path";
 import { parseAllowlist, realPath, UserError } from "./allowlist.ts";
 import { ALLOWLIST, HOME, installedPolicy, probe, ROOT, run, tempFolder } from "./install.ts";
-import { changes, INSTALL_DIR, type Policy, Rules } from "./policy.ts";
+import { allowedBy, changes, INSTALL_DIR, type Policy, Rules } from "./policy.ts";
 import { type Plist, toPlist } from "./plist.ts";
 
 const LABEL = "local.fsguard.watch";
@@ -36,8 +36,7 @@ export function readProtected(file: string): string | undefined {
 /** Which paths became allowed or stopped being allowed, for a notification. */
 export function summary(before: Policy, after: Policy, home: string): string[] {
   // A folder that doesn't exist yet has two rules, and loses one once it does. That isn't a change.
-  const allowed = (policy: Policy) =>
-    new Set(policy.WatchItems["fsguard-allowed"]?.Paths.map(({ Path }) => Path.replace(/\/$/, "")));
+  const allowed = (policy: Policy) => new Set(allowedBy(policy).map(({ Path }) => Path.replace(/\/$/, "")));
   const short = (path: string) => (path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path);
   const [old, now] = [allowed(before), allowed(after)];
   return [

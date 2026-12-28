@@ -23,8 +23,8 @@ usage: vpx _fsguard [command]
 Setup, \`apply\`, \`watch\` and \`report\` ask for your password. To change the
 allowlist: sudo vim /etc/fsguard.conf
 
-macOS's own background programs are exempt. Apple's command-line tools (cp, zsh, vim...) are held to the allowlist
-inside your home folder only, because installers need them elsewhere.`;
+Apple's programs are held to the allowlist only for names directly in your home
+folder. macOS and installers need the other places. Finder and TextEdit are exempt.`;
 
 const SANTA_LOG = "/var/db/santa/santa.log";
 
@@ -33,8 +33,9 @@ function check(paths: string[]) {
   for (const arg of paths) {
     const path = realPath(expandHome(arg, HOME));
     const verdict = rules.verdict(path);
-    const exempt = verdict === "blocked" && rules.forAppleTools.some((p) => matches(path, p));
-    console.log(`${verdict.padEnd(8)} ${path}${exempt ? "  (except for Apple's own programs)" : ""}`);
+    const note = rules.slipsThrough(path) ? "not on the allowlist, but its name starts like something that is"
+      : verdict === "blocked" && rules.system.some((p) => matches(path, p)) ? "except for Apple's own programs" : "";
+    console.log(`${verdict.padEnd(8)} ${path}${note && `  (${note})`}`);
   }
 }
 

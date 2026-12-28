@@ -12,7 +12,12 @@ export type WatchItem = {
   Options: { RuleType: string; AuditOnly: boolean; [key: string]: string | boolean };
   Processes: Program[];
 };
-export type Policy = { Version: string; WatchItems: Record<string, WatchItem> };
+export type Policy = {
+  Version: string;
+  /** Not for Santa, which ignores it: the paths below don't show what was allowed. */
+  Allowlist?: Place[];
+  WatchItems: Record<string, WatchItem>;
+};
 
 /** Where the live rules go. Root owns it, so apps can't change their own rules. */
 export const INSTALL_DIR = "/Library/Application Support/fsguard";
@@ -22,36 +27,26 @@ const MESSAGE = "This folder isn't on your fsguard allowlist.";
 const SANTA_TEAM_ID = "ZMCG7MLDV9";
 
 /**
- * Folders where writes are blocked unless something more specific allows them.
- * Santa applies the longest matching path. Temp folders, /Applications and
- * /private/var aren't listed: apps or macOS itself write there all the time.
+ * Folders where writes are blocked unless the allowlist says otherwise. Temp
+ * folders, /Applications and /private/var aren't listed: apps or macOS itself
+ * write there all the time.
  */
 const blockedFolders = (home: string) => [
   home, "/Users/Shared", "/Library", "/private/etc", "/usr/local", "/opt", INSTALL_DIR,
 ];
 
-/**
- * Apple command-line tools that can write files, by signing ID (the part after
- * "com.apple."). To look one up: codesign -dv /usr/bin/NAME
- * Shells are here because `echo x > file` is written by the shell itself, and git
- * because `git clone` and `git worktree add` create any missing parent folders.
- */
-const APPLE_TOOLS = `
-  zsh bash sh dash ksh csh
-  cp mv unlink ln mkdir rmdir mkfifo mktemp dd touch truncate install ditto
-  trash find tee split csplit sort uniq rsync scp sftp tftp curl nscurl
-  sed awk ed patch vim pico mg more xxd base64 bintrans
-  bsdtar pax cpio zip zipinfo unzipsfx gzip zcat bunzip2 bzip2recover compress
-  compression_tool aa aea xar xip hdiutil mkbom pkgbuild productbuild
-  perl perl5 ruby expect osascript osacompile sqlite3 openssl screen script
-  defaults PlistBuddy Foundation.plutil sips textutil tiffutil iconutil
-  afconvert screencapture quicklook.qlmanage
-  git
-`;
-export const APPLE_TOOL_IDS = [
-  ...APPLE_TOOLS.trim().split(/\s+/).map((tool) => `com.apple.${tool}`),
-  "com.tcltk.tclsh",
-];
+/** Apple apps that may write any name directly in the home folder, because a person is using them. */
+const APPLE_APPS = ["com.apple.finder", "com.apple.TextEdit"];
+/** Files that macOS itself keeps directly in the home folder. */
+const SYSTEM_FILES = [".CFUserTextEncoding", ".DS_Store", ".localized"];
+
+/** How many characters of a new name have to differ from every allowed name for it to be blocked. */
+const HOME_DEPTH = 3; // most names there start with the same dot
+const DEPTH = 1;
+const NAME = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- "];
+const FIRST = [...NAME, ..."!\"#$%&'()+,:;<=>@^`{|}~"]; // without the characters Santa expands
+/** What a copy or variant of an allowed folder is usually called: Developer-old, Developer2. */
+const SUFFIX = [..."-_. 0123456789"];
 
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const byPlace = (a: Place, b: Place) =>
@@ -61,25 +56,32 @@ const isFolder = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.i
 export const matches = (path: string, place: Place) =>
   place.IsPrefix ? path.startsWith(place.Path) : path === place.Path;
 
+/**
+ * What to block so that only the allowed paths stay writable in the blocked folders.
+ *
+ * Santa asks macOS about every path in a rule, and allowing a folder inside a
+ * blocked one doesn't take it out: every file opened in it would still wait for
+ * Santa. So nothing here contains an allowed path. A folder with something allowed
+ * in it is covered by the beginnings of names that nothing allowed starts with,
+ * plus what's in it now. A new name that starts like an allowed one can get through.
+ */
 export class Rules {
-  readonly blocked: Place[];
+  /** Names directly in the home folder, blocked for Apple's command-line tools too. */
+  readonly home: Place[];
+  /** Everything else, blocked for all but Apple's programs: macOS and installers need these. */
+  readonly system: Place[];
   readonly allowed: Place[];
-  /** Everywhere Apple's command-line tools may write. */
-  readonly forAppleTools: Place[];
+  private readonly folders: string[];
 
   constructor(home: string, allowlist: Entry[]) {
-    const blockedDirs = blockedFolders(home);
-    // Santa matches prefixes as plain text, so folders need a trailing slash or
-    // ~/Developer would also match ~/Developer-other.
-    this.blocked = blockedDirs.map((dir) => ({ Path: `${dir}/`, IsPrefix: true })).sort(byPlace);
-    const isBlocked = new Set(this.blocked.map((place) => place.Path));
-
+    const folders = blockedFolders(home);
+    this.folders = folders;
     const allowed = new Map<string, Place>();
     for (const { path, pattern } of allowlist) {
       // If nothing blocks it, it needs no exception.
-      if (!blockedDirs.some((dir) => path.startsWith(`${dir}/`))) continue;
+      if (!folders.some((dir) => path.startsWith(`${dir}/`))) continue;
       const add = (Path: string, IsPrefix: boolean) => {
-        if (!isBlocked.has(Path)) allowed.set(`${Path}\0${IsPrefix}`, { Path, IsPrefix });
+        if (!folders.includes(Path.replace(/\/$/, ""))) allowed.set(`${Path}\0${IsPrefix}`, { Path, IsPrefix });
       };
       if (pattern) add(path, true);
       else if (statSync(path, { throwIfNoEntry: false })?.isFile()) add(path, false);
@@ -89,71 +91,104 @@ export class Rules {
       }
     }
     this.allowed = [...allowed.values()].sort(byPlace);
-    this.forAppleTools = [
-      ...this.allowed.filter((place) => place.Path.startsWith(`${home}/`)),
-      ...outsideHome(home),
+
+    const library = join(home, "Library");
+    const system = SYSTEM_FILES.map((name) => ({ Path: join(home, name), IsPrefix: false }));
+    const free = [...this.allowed, ...system, { Path: `${library}/`, IsPrefix: true }];
+    this.home = around(home, free, HOME_DEPTH).filter((place) => !this.allows(place.Path)).sort(byPlace);
+    this.system = [
+      ...system.filter((place) => !this.allows(place.Path)),
+      ...[library, ...folders.filter((dir) => dir !== home)].flatMap((dir) => around(dir, this.allowed)),
     ].sort(byPlace);
   }
 
-  /** The same choice Santa makes for non-Apple software: the longest match wins. */
+  private allows(path: string) {
+    return this.allowed.some((place) => matches(path, place));
+  }
+
+  /** What Santa does for non-Apple software. */
   verdict(path: string): Verdict {
-    const longest = (places: Place[]) =>
-      Math.max(-1, ...places.filter((p) => matches(path, p)).map((p) => p.Path.length));
-    return longest(this.blocked) > longest(this.allowed) ? "blocked" : "allowed";
+    return [...this.home, ...this.system].some((place) => matches(path, place)) ? "blocked" : "allowed";
+  }
+
+  /** Not on the allowlist, but its name starts too much like something that is. */
+  slipsThrough(path: string): boolean {
+    return this.verdict(path) === "allowed" && !this.allows(path) &&
+      this.folders.some((dir) => path.startsWith(`${dir}/`));
   }
 
   policy(mode: Mode): Policy {
-    const options = { AllowReadAccess: true, AuditOnly: mode !== "enforce" };
+    const Options = {
+      AllowReadAccess: true,
+      AuditOnly: mode !== "enforce",
+      RuleType: "PathsWithAllowedProcesses",
+      BlockMessage: MESSAGE,
+    };
+    const santa = { TeamID: SANTA_TEAM_ID };
     return {
       Version: `fsguard-${mode}`,
+      Allowlist: this.allowed,
       WatchItems: {
-        "fsguard-blocked": {
-          Paths: this.blocked,
-          Options: { ...options, RuleType: "PathsWithAllowedProcesses", BlockMessage: MESSAGE },
-          Processes: [{ PlatformBinary: true }, { TeamID: SANTA_TEAM_ID }],
+        "fsguard-home": {
+          Paths: this.home,
+          Options: { ...Options },
+          Processes: [...APPLE_APPS.map((SigningID) => ({ SigningID, PlatformBinary: true })), santa],
         },
-        // "Deny these processes" with no processes listed: everyone may read and write.
-        // AllowReadAccess is off because it would allow nothing more, and Santa doesn't
-        // let macOS cache what it allows for that reason: it would be asked about every open.
-        "fsguard-allowed": {
-          Paths: this.allowed,
-          Options: { ...options, AllowReadAccess: false, RuleType: "PathsWithDeniedProcesses" },
-          Processes: [],
-        },
-        // No pop-up here: the tool itself reports the error in the terminal.
-        "fsguard-apple-tools": {
-          Paths: this.forAppleTools,
-          Options: {
-            ...options,
-            RuleType: "ProcessesWithAllowedPaths",
-            BlockMessage: MESSAGE,
-            EnableSilentMode: true,
-          },
-          Processes: APPLE_TOOL_IDS.map((SigningID) => ({ SigningID, PlatformBinary: true })),
-        },
+        "fsguard-system": { Paths: this.system, Options: { ...Options }, Processes: [{ PlatformBinary: true }, santa] },
       },
     };
   }
 }
 
-/**
- * Every folder that isn't the home folder or one of its parents. Santa can limit
- * a program to a list of folders, but can't say "anywhere but here", so this
- * names each sibling on the way down from / to the home folder.
- */
-function outsideHome(home: string): Place[] {
+/** Cover everything in a folder except the allowed places. */
+function around(folder: string, allowed: Place[], depth = DEPTH): Place[] {
+  const root = `${folder}/`;
+  const inside = allowed.filter((place) => place.Path.startsWith(root) && place.Path !== root);
+  if (inside.length === 0) return [{ Path: root, IsPrefix: true }];
+
   const places: Place[] = [];
-  let parent = "/";
-  for (const part of home.slice(1).split("/")) {
-    for (const name of readdirSync(parent)) {
-      const path = join(parent, name);
-      if (name !== part && isFolder(path) && !WILDCARD.test(path)) {
-        places.push({ Path: `${path}/`, IsPrefix: true });
-      }
+  const covered = (path: string) => places.some((place) => matches(path, place));
+  const names = [...new Set(inside.map(({ Path }) => Path.slice(root.length).split("/")[0]!))];
+  // ~/.claude.json* allows every longer name too.
+  const patterns = inside.filter(({ Path, IsPrefix }) => IsPrefix && !Path.slice(root.length).includes("/"));
+  const block = (start: string) => {
+    const path = root + start;
+    if (start === "..") return; // Santa doesn't expect a path to end in /. or /..
+    if (start === "." && !names.some((name) => name.startsWith("."))) return NAME.forEach((next) => block(start + next));
+    if (names.some((name) => name.startsWith(start)) || patterns.some((p) => path.startsWith(p.Path))) return;
+    if (!covered(path)) places.push({ Path: path, IsPrefix: true });
+  };
+  for (let length = 0; length < depth; length++) {
+    const starts = new Set(names.filter((name) => name.length >= length).map((name) => name.slice(0, length)));
+    for (const start of starts) for (const next of length === 0 ? FIRST : NAME) block(start + next);
+  }
+  for (const name of names) for (const next of SUFFIX) block(name + next);
+
+  // ~/.npm, when only ~/.npmrc is allowed
+  for (const name of names) {
+    for (let length = 1; length < name.length; length++) {
+      const path = root + name.slice(0, length);
+      if (path === `${root}.` || names.includes(name.slice(0, length)) || covered(path) || patterns.some((p) => path.startsWith(p.Path))) continue;
+      places.push({ Path: path, IsPrefix: false }, { Path: `${path}/`, IsPrefix: true });
     }
-    parent = join(parent, part);
+  }
+
+  for (const name of new Set([...names, ...list(folder)])) {
+    const path = root + name;
+    if (WILDCARD.test(name) || covered(path) || allowed.some((place) => matches(path, place))) continue;
+    places.push({ Path: path, IsPrefix: false }); // the folder itself, so it can't be moved or deleted
+    if (allowed.some((place) => place.Path === `${path}/`) || !isFolder(path)) continue;
+    places.push(...around(path, allowed));
   }
   return places;
+}
+
+function list(folder: string): string[] {
+  try {
+    return readdirSync(folder);
+  } catch {
+    return []; // it doesn't exist, or macOS keeps it private
+  }
 }
 
 /** The configuration profile that points Santa at the installed rules. */
@@ -182,22 +217,35 @@ export const PROFILE = {
   PayloadDescription: "Points Santa at the fsguard file access rules.",
 };
 
-/** Describe what changed between two policies, one line per path, program or option. */
+/** What a policy allows. Older versions had a rule for it. */
+export const allowedBy = (policy: Policy): Place[] =>
+  policy.Allowlist ?? policy.WatchItems["fsguard-allowed"]?.Paths ?? [];
+
+/** Describe what changed between two policies: the mode, options, programs, and what's allowed. */
 export function changes(before: Policy, after: Policy): string[] {
+  const text = (p: Place) => `${p.Path}${p.IsPrefix ? "..." : ""}`;
   const lines = (policy: Policy) => {
     const out = new Set([`mode: ${policy.Version}`]);
+    for (const p of allowedBy(policy)) out.add(`allowed: ${text(p)}`);
     for (const [name, item] of Object.entries(policy.WatchItems)) {
       for (const [key, value] of Object.entries(item.Options)) {
         if (key !== "AuditOnly") out.add(`${name}: ${key} = ${value}`); // the mode says this
       }
-      for (const p of item.Paths) out.add(`${name}: ${p.Path}${p.IsPrefix ? "..." : ""}`);
       for (const p of item.Processes) out.add(`${name}: applies to ${p.SigningID ?? JSON.stringify(p)}`);
     }
     return out;
   };
   const [old, now] = [lines(before), lines(after)];
-  return [
+  const out = [
     ...[...old.difference(now)].sort().map((line) => `- ${line}`),
     ...[...now.difference(old)].sort().map((line) => `+ ${line}`),
   ];
+  // There are thousands of these, and most are only the beginning of a name.
+  for (const name of new Set([...Object.keys(before.WatchItems), ...Object.keys(after.WatchItems)])) {
+    const paths = (policy: Policy) => new Set(policy.WatchItems[name]?.Paths.map(text));
+    const [a, b] = [paths(before), paths(after)];
+    const [gone, added] = [a.difference(b).size, b.difference(a).size];
+    if (gone + added > 0) out.push(`~ ${name}: ${b.size} watched names (${added} new, ${gone} gone)`);
+  }
+  return out;
 }

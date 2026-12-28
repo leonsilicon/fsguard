@@ -1,12 +1,12 @@
 // Uses a throwaway home folder and needs no password. It doesn't run Santa: it
 // evaluates the generated rules the way Santa 2026.11's source does.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, closeSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readAllowlist, realPath } from "../src/allowlist.ts";
 import { toPlist } from "../src/plist.ts";
-import { APPLE_TOOL_IDS, changes, matches, type Policy, PROFILE, Rules } from "../src/policy.ts";
+import { changes, matches, type Policy, PROFILE, Rules } from "../src/policy.ts";
 import { summarise } from "../src/report.ts";
 
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "fsguard-test-")));
@@ -37,22 +37,18 @@ const app: Who = { id: "com.example.app", platform: false };
 const cp: Who = { id: "com.apple.cp", platform: true };
 const zsh: Who = { id: "com.apple.zsh", platform: true };
 const git: Who = { id: "com.apple.git", platform: true };
-const daemon: Who = { id: "com.apple.cfprefsd", platform: true };
-const impostor: Who = { id: "com.apple.cp", platform: false };
+const finder: Who = { id: "com.apple.finder", platform: true };
+const impostor: Who = { id: "com.apple.finder", platform: false };
 
 function santaAllows(policy: Policy, path: string, who: Who): boolean {
   let best = { length: -1, allowed: true };
   for (const item of Object.values(policy.WatchItems)) {
-    const kind = item.Options.RuleType;
+    expect(item.Options.RuleType).toBe("PathsWithAllowedProcesses");
     const listed = item.Processes.some((p) =>
       !p.TeamID && (!p.PlatformBinary || who.platform) && (p.SigningID ?? who.id) === who.id);
     const hits = item.Paths.filter((place) => matches(path, place));
-    if (kind === "ProcessesWithAllowedPaths") {
-      if (listed && hits.length === 0) return false;
-      continue;
-    }
     for (const { Path } of hits) {
-      if (Path.length > best.length) best = { length: Path.length, allowed: listed === (kind === "PathsWithAllowedProcesses") };
+      if (Path.length > best.length) best = { length: Path.length, allowed: listed };
     }
   }
   return best.allowed;
@@ -69,17 +65,17 @@ describe("who can write where", () => {
   test.each([
     ["Developer/a", true], ["Developer/a/b", true], ["we ird(1)/a", true], ["a&b/a", true],
     ["single.txt", true], [".hist.new", true], ["Later", true], ["Later/a", true],
-    ["x", false], ["Developer", false], ["Developer-other/a", false], ["single.txt.bak", false],
-    [".zshrc", false], ["other/a", false], ["Library/LaunchAgents/a", false],
+    ["x", false], ["orca/a", false], ["Orca", false], ["Developer", false], ["Developer-other/a", false], ["Developer2", false],
+    ["Dev/a", false], ["Dev", false], ["single.txt.bak", false], [".zshrc", false], ["other/a", false], ["other", false],
   ])("~/%s: %p", (name, want) => {
     const path = join(home, name);
     for (const who of [app, cp, zsh, git, impostor]) expect(santaAllows(policy, path, who)).toBe(want);
-    expect(santaAllows(policy, path, daemon)).toBe(true);
+    expect(santaAllows(policy, path, finder)).toBe(true);
     expect(rules.verdict(path)).toBe(want ? "allowed" : "blocked");
   });
 
   test.each([
-    "/Library/LaunchDaemons/a", "/private/etc/hosts", "/opt/a", "/usr/local/lib/a", "/Users/Shared/a",
+    `${home}/Library/LaunchAgents/a`, `${home}/.DS_Store`, "/usr/local/bin", "/Library/LaunchDaemons/a", "/private/etc/hosts", "/opt/a", "/usr/local/lib/a", "/Users/Shared/a",
     "/Library/Application Support/fsguard/santa-rules.plist",
   ])("%s: Apple's programs only", (path) => {
     expect(santaAllows(policy, path, app)).toBe(false);
@@ -93,18 +89,24 @@ describe("who can write where", () => {
     expect(santaAllows(policy, path, cp)).toBe(true);
   });
 
-  // Santa checks the option before the programs, and lets macOS cache an allowed open only without it.
-  test("reads are allowed everywhere, and cached in allowed folders", () => {
-    const { "fsguard-allowed": allowed, ...others } = policy.WatchItems;
-    expect(allowed!.Options).toMatchObject({ AllowReadAccess: false, RuleType: "PathsWithDeniedProcesses" });
-    expect(allowed!.Processes).toEqual([]);
-    for (const item of Object.values(others)) expect(item.Options.AllowReadAccess).toBe(true);
+  // Santa is asked about every file opened under a watched path, even an allowed one.
+  test("nothing that's allowed is watched", () => {
+    const watched = Object.values(policy.WatchItems).flatMap((item) => item.Paths);
+    for (const { Path } of rules.allowed) expect(watched.filter((place) => matches(`${Path}x`, place))).toEqual([]);
+    expect(watched.some(({ Path }) => Path === `${home}/` || Path === `${home}/Library/` && rules.allowed.some((p) => p.Path.startsWith(Path)))).toBe(false);
+    for (const { Path } of watched) expect(Path).not.toMatch(/[*?[\]\\]|\/\.{1,2}(\/|$)/); // Santa would expand or skip it
+  });
+
+  test("a few new names that start like an allowed one get through, and are reported", () => {
+    for (const name of ["Deve", "Devil"]) expect(rules.slipsThrough(join(home, name))).toBe(name === "Devil");
+    for (const path of ["Developer/a", ".histx", "x"]) expect(rules.slipsThrough(join(home, path))).toBe(false);
+    expect(rules.slipsThrough("/tmp/a")).toBe(false);
   });
 
   test("audit only logs, enforce blocks", () => {
     const flags = (p: Policy) => Object.values(p.WatchItems).map((item) => item.Options.AuditOnly);
-    expect(flags(rules.policy("audit"))).toEqual([true, true, true]);
-    expect(flags(policy)).toEqual([false, false, false]);
+    expect(flags(rules.policy("audit"))).toEqual([true, true]);
+    expect(flags(policy)).toEqual([false, false]);
   });
 });
 
@@ -139,15 +141,16 @@ test("changes lists what was added and removed", () => {
   const before = load().policy("audit");
   const after = load(`${LIST.replace("~/Developer\n", "")}~/other\n`).policy("enforce");
   const lines = changes(before, after);
-  expect(lines).toContain(`+ fsguard-allowed: ${home}/other/...`);
-  expect(lines).toContain(`- fsguard-allowed: ${home}/Developer/...`);
+  expect(lines).toContain(`+ allowed: ${home}/other/...`);
+  expect(lines).toContain(`- allowed: ${home}/Developer/...`);
   expect(lines).toContain("+ mode: fsguard-enforce");
+  expect(lines.length).toBeLessThan(10); // not every watched name
   expect(changes(before, before)).toEqual([]);
   const old = structuredClone(before);
-  old.WatchItems["fsguard-allowed"]!.Options.AllowReadAccess = true;
+  old.WatchItems["fsguard-home"]!.Options.AllowReadAccess = false;
   expect(changes(old, before)).toEqual([
-    "- fsguard-allowed: AllowReadAccess = true",
-    "+ fsguard-allowed: AllowReadAccess = false",
+    "- fsguard-home: AllowReadAccess = false",
+    "+ fsguard-home: AllowReadAccess = true",
   ]);
 });
 
@@ -175,27 +178,3 @@ test("command line", () => {
   expect(cli("help").code).toBe(0);
   for (const args of [["nonsense"], ["apply"], ["apply", "sideways"], ["check"]]) expect(cli(...args).code).toBe(2);
 });
-
-// A typo in the list would silently leave a gap.
-test("every listed Apple tool exists", () => {
-  const compiled = (path: string) => {
-    try {
-      const fd = openSync(path, "r");
-      const magic = Buffer.alloc(4);
-      readSync(fd, magic, 0, 4, 0);
-      closeSync(fd);
-      return ["cafebabe", "cffaedfe"].includes(magic.toString("hex"));
-    } catch {
-      return false;
-    }
-  };
-  // codesign stops at the first script in a batch, so only pass compiled programs.
-  const files = ["/bin", "/usr/bin", "/usr/sbin"]
-    .flatMap((dir) => readdirSync(dir).map((name) => join(dir, name)))
-    .filter(compiled);
-  // /usr/bin/git only launches the real one, which has its own signing ID.
-  const git = Bun.spawnSync(["/usr/bin/xcrun", "-f", "git"]).stdout.toString().trim();
-  const info = Bun.spawnSync(["/usr/bin/codesign", "-dv", ...files, "/usr/libexec/PlistBuddy", git]).stderr.toString();
-  const ids = new Set([...info.matchAll(/^Identifier=(.*)$/gm)].map((match) => match[1]!));
-  expect(APPLE_TOOL_IDS.filter((id) => !ids.has(id))).toEqual([]);
-}, 30_000);
