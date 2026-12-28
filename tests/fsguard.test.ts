@@ -36,6 +36,7 @@ type Who = { id: string; platform: boolean };
 const app: Who = { id: "com.example.app", platform: false };
 const cp: Who = { id: "com.apple.cp", platform: true };
 const zsh: Who = { id: "com.apple.zsh", platform: true };
+const git: Who = { id: "com.apple.git", platform: true };
 const daemon: Who = { id: "com.apple.cfprefsd", platform: true };
 const impostor: Who = { id: "com.apple.cp", platform: false };
 
@@ -72,7 +73,7 @@ describe("who can write where", () => {
     [".zshrc", false], ["other/a", false], ["Library/LaunchAgents/a", false],
   ])("~/%s: %p", (name, want) => {
     const path = join(home, name);
-    for (const who of [app, cp, zsh, impostor]) expect(santaAllows(policy, path, who)).toBe(want);
+    for (const who of [app, cp, zsh, git, impostor]) expect(santaAllows(policy, path, who)).toBe(want);
     expect(santaAllows(policy, path, daemon)).toBe(true);
     expect(rules.verdict(path)).toBe(want ? "allowed" : "blocked");
   });
@@ -178,7 +179,9 @@ test("every listed Apple tool exists", () => {
   const files = ["/bin", "/usr/bin", "/usr/sbin"]
     .flatMap((dir) => readdirSync(dir).map((name) => join(dir, name)))
     .filter(compiled);
-  const info = Bun.spawnSync(["/usr/bin/codesign", "-dv", ...files, "/usr/libexec/PlistBuddy"]).stderr.toString();
+  // /usr/bin/git only launches the real one, which has its own signing ID.
+  const git = Bun.spawnSync(["/usr/bin/xcrun", "-f", "git"]).stdout.toString().trim();
+  const info = Bun.spawnSync(["/usr/bin/codesign", "-dv", ...files, "/usr/libexec/PlistBuddy", git]).stderr.toString();
   const ids = new Set([...info.matchAll(/^Identifier=(.*)$/gm)].map((match) => match[1]!));
   expect(APPLE_TOOL_IDS.filter((id) => !ids.has(id))).toEqual([]);
 }, 30_000);

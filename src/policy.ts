@@ -33,7 +33,8 @@ const blockedFolders = (home: string) => [
 /**
  * Apple command-line tools that can write files, by signing ID (the part after
  * "com.apple."). To look one up: codesign -dv /usr/bin/NAME
- * Shells are here because `echo x > file` is written by the shell itself.
+ * Shells are here because `echo x > file` is written by the shell itself, and git
+ * because `git clone` and `git worktree add` create any missing parent folders.
  */
 const APPLE_TOOLS = `
   zsh bash sh dash ksh csh
@@ -45,6 +46,7 @@ const APPLE_TOOLS = `
   perl perl5 ruby expect osascript osacompile sqlite3 openssl screen script
   defaults PlistBuddy Foundation.plutil sips textutil tiffutil iconutil
   afconvert screencapture quicklook.qlmanage
+  git
 `;
 export const APPLE_TOOL_IDS = [
   ...APPLE_TOOLS.trim().split(/\s+/).map((tool) => `com.apple.${tool}`),
